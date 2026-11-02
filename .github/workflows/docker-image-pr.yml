@@ -21,6 +21,14 @@ on:
       - scripts/ci/prepare_docker_context.sh
       - scripts/ci/dist_runner_memory.sh
       - scripts/ci/smoke_docker_compose.sh
+      - scripts/ci/smoke_release_image_no_shell.sh
+      - scripts/ci/mock_chat_server.py
+      # Where the native runtime decides whether a shell exists and which
+      # shell-dependent tools are registered; the shell-free release image
+      # smoke guards them.
+      - crates/zeroclaw-config/src/platform/**
+      - crates/zeroclaw-runtime/src/tools/mod.rs
+      - crates/zeroclaw-runtime/src/skills/mod.rs
 
 concurrency:
   group: docker-image-pr-${{ github.event.pull_request.number }}
@@ -62,7 +70,7 @@ jobs:
           # the release workflow therefore gains nothing from the source
           # matrix, and on long-lived PRs that edit it for unrelated release
           # steps it reran every push.
-          source_inputs='^(Dockerfile|Dockerfile\.debian|Dockerfile\.alpine|Dockerfile\.ci|Containerfile|dev/ci/(filter-emudhra-ca-bundle\.sh|test_filter_emudhra_ca_bundle\.py)|crates/zeroclaw-tls/tests/fixtures/emudhra/.*|docker-compose\.yml|docker-compose\.alpine\.yml|\.dockerignore|dev/config\.template\.toml|\.github/workflows/docker-image-pr\.yml|scripts/ci/prepare_docker_context\.sh|scripts/ci/dist_runner_memory\.sh|scripts/ci/smoke_docker_compose\.sh)$'
+          source_inputs='^(Dockerfile|Dockerfile\.debian|Dockerfile\.alpine|Dockerfile\.ci|Containerfile|dev/ci/(filter-emudhra-ca-bundle\.sh|test_filter_emudhra_ca_bundle\.py)|crates/zeroclaw-tls/tests/fixtures/emudhra/.*|docker-compose\.yml|docker-compose\.alpine\.yml|\.dockerignore|dev/config\.template\.toml|\.github/workflows/docker-image-pr\.yml|scripts/ci/prepare_docker_context\.sh|scripts/ci/dist_runner_memory\.sh|scripts/ci/smoke_docker_compose\.sh|scripts/ci/smoke_release_image_no_shell\.sh|scripts/ci/mock_chat_server\.py|crates/zeroclaw-config/src/platform/.*|crates/zeroclaw-runtime/src/(tools|skills)/mod\.rs)$'
           source_builds=true
 
           if [ -n "$changed_files" ] && \
@@ -75,6 +83,12 @@ jobs:
              ! printf '%s\n' "$changed_files" | grep -Eqv '^(docker-compose\.yml|docker-compose\.alpine\.yml)$'; then
             prebuilt_images=false
             source_matrix='{"include":[{"dockerfile":"Dockerfile.alpine","platform":"linux/amd64","tag":"zeroclaw-pr-source-alpine:build","cache-scope":"docker-source-alpine-amd64","gateway_smoke":true}]}'
+          elif [ -n "$changed_files" ] && \
+               ! printf '%s\n' "$changed_files" | grep -Eqv '^(scripts/ci/smoke_release_image_no_shell\.sh|scripts/ci/mock_chat_server\.py|crates/zeroclaw-config/src/platform/.*|crates/zeroclaw-runtime/src/(tools|skills)/mod\.rs)$'; then
+            # Only the shell-capability code or its smoke changed: build the
+            # shell-free release image once and run its smoke, nothing else.
+            prebuilt_images=false
+            source_matrix='{"include":[{"dockerfile":"Dockerfile","platform":"linux/amd64","tag":"zeroclaw-pr-source-default:build","cache-scope":"docker-source-default-amd64","gateway_smoke":true}]}'
           elif [ -n "$changed_files" ] && \
                ! printf '%s\n' "$changed_files" | grep -Eqv '^Containerfile$'; then
             prebuilt_images=false
@@ -214,6 +228,14 @@ jobs:
         env:
           ZEROCLAW_COMPOSE_SMOKE_IMAGE: ${{ matrix.tag }}
         run: bash scripts/ci/smoke_docker_compose.sh
+
+      # The root Dockerfile's last stage is the shell-free distroless release
+      # image; the Alpine and Debian variants have a shell and are excluded.
+      - name: Smoke shell-free release image serves a webhook turn
+        if: matrix.dockerfile == 'Dockerfile' && matrix.gateway_smoke
+        env:
+          ZEROCLAW_NO_SHELL_SMOKE_IMAGE: ${{ matrix.tag }}
+        run: bash scripts/ci/smoke_release_image_no_shell.sh
 
       - name: Smoke Alpine binaries
         if: matrix.dockerfile == 'Dockerfile.alpine' && matrix.platform == 'linux/amd64' && !matrix.cargo_flags
