@@ -598,7 +598,7 @@ pub fn resolve_state_file_path(config_dir: &Path, state_file: &str) -> PathBuf {
 fn persist(state_path: &Path, state: &EstopState) -> Result<()> {
     match persist_replacing(state_path, state)? {
         None => Ok(()),
-        Some(sync_error) => Err(anyhow::anyhow!(sync_error)),
+        Some(sync_error) => Err(anyhow::Error::msg(sync_error)),
     }
 }
 

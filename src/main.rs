@@ -20454,6 +20454,8 @@ mod tests {
                     ("revision", "1"),
                     ("durable", "true"),
                     ("command", "agent"),
+                    ("daemon", "d"),
+                    ("cli", "c"),
                 ],
                 "",
             );
