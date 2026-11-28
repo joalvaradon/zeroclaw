@@ -14258,19 +14258,78 @@ Add pricing to the active provider profile or supply a catalog entry."
 
 /// Commands that execute tools or agent turns in their own process, outside
 /// the daemon that owns the emergency-stop authority.
+///
+/// The match is exhaustive on purpose, with no wildcard arm: a new command or
+/// subcommand does not compile until someone decides whether it runs tools in
+/// this process. A list of only the refused commands would let an overlooked
+/// one run ungated, which is how `gateway restart` slipped through.
 #[cfg(feature = "agent-runtime")]
 fn estop_standalone_command(command: &Commands) -> Option<&'static str> {
     match command {
+        // Run tools or agent turns in this process.
         Commands::Agent { .. } => Some("agent"),
         #[cfg(feature = "channel-acp-server")]
         Commands::Acp { .. } => Some("acp"),
-        Commands::Gateway {
-            gateway_command: None | Some(zeroclaw::GatewayCommands::Start { .. }),
-        } => Some("gateway"),
-        Commands::Channel {
-            channel_command: ChannelCommands::Start,
-        } => Some("channel start"),
-        _ => None,
+        Commands::Gateway { gateway_command } => match gateway_command {
+            None | Some(zeroclaw::GatewayCommands::Start { .. }) => Some("gateway"),
+            Some(zeroclaw::GatewayCommands::Restart { .. }) => Some("gateway restart"),
+            Some(zeroclaw::GatewayCommands::GetPaircode { .. }) => None,
+        },
+        Commands::Channel { channel_command } => match channel_command {
+            ChannelCommands::Start => Some("channel start"),
+            ChannelCommands::List
+            | ChannelCommands::Doctor
+            | ChannelCommands::Add { .. }
+            | ChannelCommands::Remove { .. }
+            | ChannelCommands::BindTelegram { .. }
+            // An operator's one-off message; it does not start the agent loop.
+            | ChannelCommands::Send { .. } => None,
+        },
+        // Replays a recorded trace through an agent that has real tools.
+        Commands::Eval { eval_command } => match eval_command {
+            EvalCommands::Run { .. } => Some("eval run"),
+        },
+
+        // Not refused: the daemon is the process that runs the work.
+        Commands::Daemon { .. } => None,
+        // Not refused: these talk to the daemon, or only read and edit
+        // configuration and stored data.
+        #[cfg(not(feature = "channel-acp-server"))]
+        Commands::Acp { .. } => None,
+        Commands::Quickstart { .. }
+        | Commands::Onboard { .. }
+        | Commands::Service { .. }
+        | Commands::Doctor { .. }
+        | Commands::Status { .. }
+        | Commands::Security { .. }
+        | Commands::Relay { .. }
+        | Commands::Estop { .. }
+        | Commands::Cron { .. }
+        | Commands::Models { .. }
+        | Commands::Providers { .. }
+        | Commands::Agents { .. }
+        | Commands::Channels { .. }
+        | Commands::Integrations { .. }
+        | Commands::Skills { .. }
+        | Commands::Browse { .. }
+        | Commands::Sop { .. }
+        | Commands::Migrate { .. }
+        | Commands::Auth { .. }
+        | Commands::Oidc { .. }
+        | Commands::Hardware { .. }
+        | Commands::Peripheral { .. }
+        | Commands::Memory { .. }
+        | Commands::Config { .. }
+        | Commands::Update { .. }
+        | Commands::SelfTest { .. }
+        | Commands::Completions { .. }
+        | Commands::MarkdownHelp
+        | Commands::MarkdownSchema
+        | Commands::Desktop { .. }
+        | Commands::Props { .. }
+        | Commands::Locales { .. } => None,
+        #[cfg(feature = "plugins-wasm")]
+        Commands::Plugin { .. } => None,
     }
 }
 
@@ -20258,14 +20317,45 @@ mod tests {
             ),
             (&["zeroclaw", "gateway"][..], Some("gateway")),
             (&["zeroclaw", "gateway", "start"][..], Some("gateway")),
+            // `gateway restart` starts a gateway in the CLI process.
+            (
+                &["zeroclaw", "gateway", "restart"][..],
+                Some("gateway restart"),
+            ),
+            (&["zeroclaw", "gateway", "get-paircode"][..], None),
             (&["zeroclaw", "channel", "start"][..], Some("channel start")),
+            (&["zeroclaw", "channel", "list"][..], None),
+            (&["zeroclaw", "channel", "doctor"][..], None),
+            (
+                &[
+                    "zeroclaw",
+                    "channel",
+                    "send",
+                    "hi",
+                    "--channel-id",
+                    "telegram",
+                    "--recipient",
+                    "1",
+                ][..],
+                None,
+            ),
+            // `eval run` replays a trace through an agent with real tools.
+            (&["zeroclaw", "eval", "run"][..], Some("eval run")),
             (&["zeroclaw", "daemon"][..], None),
             (&["zeroclaw", "estop", "status"][..], None),
+            (&["zeroclaw", "cron", "list"][..], None),
         ] {
             let cli = Cli::try_parse_from(argv)
                 .unwrap_or_else(|error| panic!("{argv:?} should parse: {error}"));
             assert_eq!(estop_standalone_command(&cli.command), expected, "{argv:?}");
         }
+    }
+
+    #[test]
+    #[cfg(all(feature = "agent-runtime", feature = "channel-acp-server"))]
+    fn the_acp_server_is_one_of_the_commands_estop_refuses() {
+        let cli = Cli::try_parse_from(["zeroclaw", "acp"]).expect("`zeroclaw acp` should parse");
+        assert_eq!(estop_standalone_command(&cli.command), Some("acp"));
     }
 
     #[test]
