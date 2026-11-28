@@ -66,6 +66,7 @@ jobs:
         run: >
           cargo test --locked -p zeroclaw-runtime --lib -- --test-threads=1
           dispatch_gate shell_job_is_refused deferred_not_consumed estop rpc:: otp i18n
+          forge_comment_refused delegating_wrappers cron::scheduler
       - name: zeroclaw-runtime process-wide gate tests
         run: >
           cargo test --locked -p zeroclaw-runtime

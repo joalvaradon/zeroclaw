@@ -215,7 +215,9 @@ fn commands_that_run_tools_outside_the_daemon_refuse_to_start_while_estop_is_ena
         (&["agent", "--agent", "default"][..], "zeroclaw agent"),
         (&["gateway"][..], "zeroclaw gateway"),
         (&["gateway", "start"][..], "zeroclaw gateway"),
+        (&["gateway", "restart"][..], "zeroclaw gateway restart"),
         (&["channel", "start"][..], "zeroclaw channel start"),
+        (&["eval", "run"][..], "zeroclaw eval run"),
     ] {
         let output = run_command_with_timeout(dir.path(), args, std::time::Duration::from_secs(60));
         let stderr = String::from_utf8_lossy(&output.stderr);

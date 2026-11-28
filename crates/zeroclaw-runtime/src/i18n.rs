@@ -2724,7 +2724,7 @@ mod tests {
     #[test]
     fn estop_strings_are_translated_in_every_locale() {
         type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
-        let cases: [Case; 17] = [
+        let cases: [Case; 18] = [
             ("cli-estop-about", &[], &[]),
             ("cli-status-estop", &[("v", "true")], &["true"]),
             (
@@ -2743,6 +2743,11 @@ mod tests {
                 "cli-estop-state-unknown",
                 &[("error", "timed out")],
                 &["timed out", "zeroclaw estop status"],
+            ),
+            (
+                "cli-estop-version-mismatch",
+                &[("daemon", "0.9.0"), ("cli", "1.0.0")],
+                &["0.9.0", "1.0.0"],
             ),
             ("cli-estop-disabled", &[], &["security.estop.enabled"]),
             (

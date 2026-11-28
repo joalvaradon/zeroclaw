@@ -14604,6 +14604,13 @@ async fn handle_estop_command(
                 }
             }
             Err(LocalRpcCallError::Remote { message, .. }) => bail!(message),
+            // The versions differ: only `initialize` was sent, so the request
+            // did not reach the daemon and the state did not change.
+            Err(LocalRpcCallError::VersionMismatch { daemon, cli }) => bail!(ta(
+                "cli-estop-version-mismatch",
+                &[("daemon", &daemon), ("cli", &cli)],
+                ""
+            )),
             // The request may have reached the daemon before the transport
             // failed (timeout, protocol error): say the state is unknown.
             Err(other) => bail!(ta(
@@ -20427,6 +20434,7 @@ mod tests {
         for key in [
             "cli-estop-daemon-required",
             "cli-estop-state-unknown",
+            "cli-estop-version-mismatch",
             "cli-estop-disabled",
             "cli-estop-kill-all",
             "cli-estop-revision",

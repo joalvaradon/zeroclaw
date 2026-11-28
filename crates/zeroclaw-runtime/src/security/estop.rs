@@ -1,15 +1,18 @@
 //! Emergency-stop authority.
 //!
 //! One [`EstopAuthority`] exists per process. It owns the live stop state and
-//! a monotonic revision; every `engage`/`resume` is one transaction under a
-//! single lock (read, authorize, mutate, commit). The tool-dispatch gate reads
-//! the same in-memory state through [`zeroclaw_api::dispatch_gate`], so there
-//! is no cache and no acknowledgement barrier: a call whose gate runs after an
-//! `engage` returned observes it.
+//! a monotonic revision; every `engage`/`resume` is one transaction serialized
+//! by a transaction mutex (read, authorize, mutate, commit). The state itself
+//! sits behind a separate read-write lock that the tool-dispatch gate reads
+//! through [`zeroclaw_api::dispatch_gate`], so there is no cache and no
+//! acknowledgement barrier: a call whose gate runs after an `engage` returned
+//! observes it.
 //!
 //! The state file is a recovery record. It is read once when the authority is
 //! created and never again; its contents or presence do not decide live
-//! enforcement.
+//! enforcement. A missing file is a first start with nothing engaged, so a
+//! stop that was engaged and whose file was then deleted is not restored; an
+//! unreadable or unparsable file starts the authority in kill-all.
 //!
 //! Enforced today: `kill_all` and `frozen_tools`. `network_kill` and
 //! `blocked_domains` are not enforced by any path; they are accepted only as
@@ -368,32 +371,61 @@ impl EstopAuthority {
         next.normalize();
 
         // Persist before publishing: a failed write leaves the stop in place.
-        // The state lock is not held across the write.
-        if let Err(error) = persist(&self.state_path, &next) {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "path": self.state_path.display().to_string(),
-                        "error": format!("{error:#}"),
-                    })),
-                "estop resume authorized but the state file could not be written"
-            );
-            let spent = if self.require_otp_to_resume {
-                "; the one-time code was used, so the next attempt needs a new one"
-            } else {
-                ""
-            };
-            return Err(anyhow::Error::new(ResumeNotSaved(format!(
-                "the emergency-stop state file could not be written, so the stop is still in place{spent}"
-            ))));
-        }
+        // The state lock is not held across the write. A file that was
+        // replaced but whose directory could not be synced already holds the
+        // resumed state, so the stop is lifted in memory too and the snapshot
+        // reports it as not durable, instead of leaving memory and file apart.
+        let sync_error = match persist_replacing(&self.state_path, &next) {
+            Ok(sync_error) => sync_error,
+            Err(error) => {
+                return Err(self.resume_not_saved(&error));
+            }
+        };
         let mut inner = self.inner.write();
         inner.state = next;
-        inner.durable = true;
-        inner.persist_error = None;
+        match sync_error {
+            None => {
+                inner.durable = true;
+                inner.persist_error = None;
+            }
+            Some(message) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "path": self.state_path.display().to_string(),
+                            "error": message,
+                        })),
+                    "estop state file replaced but its directory could not be synced"
+                );
+                inner.durable = false;
+                inner.persist_error = Some(message);
+            }
+        }
         Ok(inner.snapshot())
+    }
+
+    /// The error for a resume whose state file could not be written.
+    fn resume_not_saved(&self, error: &anyhow::Error) -> anyhow::Error {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({
+                    "path": self.state_path.display().to_string(),
+                    "error": format!("{error:#}"),
+                })),
+            "estop resume authorized but the state file could not be written"
+        );
+        let spent = if self.require_otp_to_resume {
+            "; the one-time code was used, so the next attempt needs a new one"
+        } else {
+            ""
+        };
+        anyhow::Error::new(ResumeNotSaved(format!(
+            "the emergency-stop state file could not be written, so the stop is still in place{spent}"
+        )))
     }
 
     /// Authorize a resume. The one-time code is consumed before the state
@@ -564,6 +596,17 @@ pub fn resolve_state_file_path(config_dir: &Path, state_file: &str) -> PathBuf {
 /// Write the state atomically and durably: temp file, `fsync`, rename, then
 /// `fsync` of the directory where the platform allows it.
 fn persist(state_path: &Path, state: &EstopState) -> Result<()> {
+    match persist_replacing(state_path, state)? {
+        None => Ok(()),
+        Some(sync_error) => Err(anyhow::anyhow!(sync_error)),
+    }
+}
+
+/// [`persist`], but a failure of the final directory `fsync` is returned as
+/// `Ok(Some(message))`: by then the file already holds the new state, so the
+/// caller can tell "not written" from "written, not yet known to survive a
+/// crash". `Err` always means the file was not replaced.
+fn persist_replacing(state_path: &Path, state: &EstopState) -> Result<Option<String>> {
     let parent = state_path.parent();
     if let Some(parent) = parent {
         fs::create_dir_all(parent).with_context(|| {
@@ -616,13 +659,16 @@ fn persist(state_path: &Path, state: &EstopState) -> Result<()> {
     }
 
     #[cfg(unix)]
-    if let Some(parent) = parent {
-        fs::File::open(parent)
-            .and_then(|dir| dir.sync_all())
-            .with_context(|| format!("Failed to sync estop state dir {}", parent.display()))?;
+    if let Some(parent) = parent
+        && let Err(error) = fs::File::open(parent).and_then(|dir| dir.sync_all())
+    {
+        return Ok(Some(format!(
+            "Failed to sync estop state dir {}: {error}",
+            parent.display()
+        )));
     }
 
-    Ok(())
+    Ok(None)
 }
 
 /// A scope list that the requested level does not take.
@@ -906,6 +952,46 @@ mod tests {
         assert!(authority.check_tool("shell").is_err());
     }
 
+    /// The file is replaced but its directory cannot be opened to sync: the
+    /// file already says "resumed", so memory must say so too, and the
+    /// snapshot must report that it is not known to be durable.
+    #[cfg(unix)]
+    #[test]
+    fn a_resume_whose_directory_sync_fails_is_applied_and_reported_not_durable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir(&state_dir).unwrap();
+        let state_path = state_dir.join("estop-state.json");
+        let cfg = estop_config(&state_path);
+        let authority = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
+        authority.engage(EstopLevel::KillAll).unwrap();
+
+        // Write and search permission without read: `rename` works, opening
+        // the directory to sync it does not (unless the test runs as root).
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o300)).unwrap();
+        let can_open = fs::File::open(&state_dir).is_ok();
+        let result = if can_open {
+            None
+        } else {
+            Some(authority.resume(ResumeSelector::KillAll, None))
+        };
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let Some(result) = result else {
+            return;
+        };
+
+        let snapshot = result.expect("the file was replaced, so the resume applies");
+        assert!(!snapshot.state.kill_all);
+        assert!(!snapshot.durable);
+        assert!(snapshot.persist_error.is_some());
+        assert!(authority.check_tool("shell").is_ok());
+        let on_disk: EstopState =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert!(!on_disk.kill_all, "memory and file must agree");
+    }
+
     #[cfg(unix)]
     #[test]
     fn state_file_is_private_and_leaves_no_temporary_files() {
@@ -1097,6 +1183,40 @@ mod tests {
             .resume(ResumeSelector::KillAll, Some(&code))
             .expect_err("the same code must not authorize a second resume");
         assert!(replay.to_string().contains("Invalid OTP code"));
+        assert!(authority.status().state.kill_all);
+    }
+
+    /// The code is consumed before the state file is written, so a write that
+    /// then fails leaves the stop in place and spends the code.
+    #[test]
+    fn a_resume_whose_write_fails_spends_the_code_and_keeps_the_stop() {
+        let dir = tempdir().unwrap();
+        let state_path = dir.path().join("estop-state.json");
+        let mut cfg = estop_config(&state_path);
+        cfg.require_otp_to_resume = true;
+        let validator = otp_validator(dir.path());
+        let code = validator.code_for_timestamp(now_secs());
+        let authority = EstopAuthority::new(&cfg, dir.path(), Some(validator)).unwrap();
+        authority.engage(EstopLevel::KillAll).unwrap();
+
+        fs::remove_file(&state_path).unwrap();
+        fs::create_dir(&state_path).unwrap();
+        let failed = authority
+            .resume(ResumeSelector::KillAll, Some(&code))
+            .expect_err("the write fails");
+        assert!(failed.is::<ResumeNotSaved>(), "{failed:#}");
+        assert!(
+            failed.to_string().contains("one-time code was used"),
+            "{failed:#}"
+        );
+        assert!(authority.status().state.kill_all);
+
+        // The file is writable again, but the same code no longer works.
+        fs::remove_dir(&state_path).unwrap();
+        let replay = authority
+            .resume(ResumeSelector::KillAll, Some(&code))
+            .expect_err("the spent code is refused");
+        assert!(replay.is::<ResumeDenied>(), "{replay:#}");
         assert!(authority.status().state.kill_all);
     }
 }

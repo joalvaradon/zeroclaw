@@ -1045,6 +1045,7 @@ cli-estop-resume-done = Estop の再開が完了しました。
 cli-estop-engaged = Estop を作動させました。
 cli-estop-daemon-required = `zeroclaw estop` には、緊急停止の状態を保持する実行中の ZeroClaw デーモンが必要ですが、{$path} には接続できません。何も変更されていません。デーモン（`zeroclaw daemon` または `zeroclaw service start`）を起動して再試行してください。
 cli-estop-state-unknown = デーモンが緊急停止の要求を確認しませんでした（{$error}）。状態が変わった可能性があります。`zeroclaw estop status` で確認してください。
+cli-estop-version-mismatch = デーモンのバージョンは {$daemon} ですが、この CLI は {$cli} です。何も送信されておらず、緊急停止の状態は変わっていません。同じビルドからデーモンを再起動し、コマンドをもう一度実行してください。
 cli-estop-disabled = 実行中のデーモンでは緊急停止が有効になっていません（security.estop.enabled）。何も変更されていません。
 cli-estop-kill-all = {"  "}kill_all:        {$v}
 cli-estop-revision = {"  "}リビジョン:        {$revision}（永続化: {$durable}）

@@ -181,6 +181,11 @@ pub enum LocalRpcCallError {
     },
     #[error("local daemon protocol failed: {0}")]
     Protocol(String),
+    /// The daemon answered `initialize` but runs another version than this
+    /// client. Nothing but `initialize` was sent, so the request itself did
+    /// not reach the daemon.
+    #[error("daemon version {daemon} does not match CLI {cli}")]
+    VersionMismatch { daemon: String, cli: String },
     #[error("local daemon rejected the request ({code}): {message}")]
     Remote {
         code: i64,
@@ -308,10 +313,10 @@ pub async fn call_local(
             LocalRpcCallError::Protocol("initialize response omitted server_version".to_string())
         })?;
     if server_version != env!("CARGO_PKG_VERSION") {
-        return Err(LocalRpcCallError::Protocol(format!(
-            "daemon version {server_version} does not match CLI {}",
-            env!("CARGO_PKG_VERSION")
-        )));
+        return Err(LocalRpcCallError::VersionMismatch {
+            daemon: server_version.to_string(),
+            cli: env!("CARGO_PKG_VERSION").to_string(),
+        });
     }
     request_response(&mut stream, "cli-request", method, params).await
 }

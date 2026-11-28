@@ -1217,6 +1217,7 @@ cli-estop-resume-done = Estop resume completed.
 cli-estop-engaged = Estop engaged.
 cli-estop-daemon-required = `zeroclaw estop` needs the running ZeroClaw daemon, which owns the emergency-stop state, and none is reachable at {$path}. Nothing was changed. Start the daemon (`zeroclaw daemon` or `zeroclaw service start`) and retry.
 cli-estop-state-unknown = The daemon did not confirm the emergency-stop request ({$error}). The state may or may not have changed; run `zeroclaw estop status` to check.
+cli-estop-version-mismatch = The daemon runs version {$daemon} but this CLI is {$cli}, so nothing was sent and the emergency-stop state did not change. Restart the daemon from the same build and run the command again.
 cli-estop-disabled = Emergency stop is not enabled in the running daemon (security.estop.enabled). Nothing was changed.
 cli-estop-kill-all = {"  "}kill_all:        {$v}
 cli-estop-revision = {"  "}revision:        {$revision} (durable: {$durable})

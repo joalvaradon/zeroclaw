@@ -202,6 +202,11 @@ pub(crate) fn undispatchable_tool_outcome(
     let mut denied = None;
     let unknown = match resolve_dispatch_tool(call_name, dispatch, tool_call_id) {
         DispatchResolution::Available(_) => {
+            // This asks about the name as the model wrote it and only refuses
+            // early, so the refusal is reported without running anything. A
+            // name that this check lets through (an alias, say) is not thereby
+            // allowed: the gate is asked again with the tool's own name in
+            // `Tool::execute_with_context`, just before the tool body.
             match zeroclaw_api::dispatch_gate::check_tool(call_name) {
                 Ok(()) => return None,
                 Err(refusal) => {

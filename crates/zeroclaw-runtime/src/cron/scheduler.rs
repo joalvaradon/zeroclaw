@@ -1004,6 +1004,15 @@ async fn process_due_jobs(
 
     let max_concurrent = config.scheduler.max_concurrent.max(1);
     let mut in_flight = stream::iter(jobs.into_iter().filter_map(|job| {
+        // A job the stop refuses is released without a run, a log line or a
+        // dashboard event: it is due again on the next poll, and reporting it
+        // each time would repeat the same refusal every few seconds for as
+        // long as the stop lasts. `execute_and_persist_job` asks again, for a
+        // stop that is engaged between here and the run.
+        if stop_refusal(&job).is_err() {
+            let _ = release_job(config, &job.id);
+            return None;
+        }
         // Selection already drops unowned jobs; this guards callers that
         // hand in jobs from elsewhere.
         if resolve_owning_agent(config, &job).is_none() {
@@ -1076,6 +1085,17 @@ async fn process_due_jobs(
     }
 }
 
+/// Whether the emergency stop refuses this job now. A shell job is the
+/// `shell` tool's work by another route, so kill-all and a freeze of `shell`
+/// both refuse it; an agent job is refused only by kill-all.
+fn stop_refusal(job: &CronJob) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
+    match job.job_type {
+        JobType::Shell => zeroclaw_api::dispatch_gate::check_work("scheduled shell job")
+            .and_then(|()| zeroclaw_api::dispatch_gate::check_tool("shell")),
+        JobType::Agent => zeroclaw_api::dispatch_gate::check_work("scheduled agent job"),
+    }
+}
+
 async fn execute_and_persist_job(
     config: &Config,
     security: &SecurityPolicy,
@@ -1097,10 +1117,10 @@ async fn execute_and_persist_job(
     // A shell job the emergency stop refuses is deferred, not run and not
     // recorded: a failed run would disable a one-shot job and skip a recurring
     // job's occurrence for good, so neither would run after the stop is lifted.
-    if matches!(job.job_type, JobType::Shell)
-        && let Err(denied) = zeroclaw_api::dispatch_gate::check_work("scheduled shell job")
-            .and_then(|()| zeroclaw_api::dispatch_gate::check_tool("shell"))
-    {
+    // An agent job is deferred the same way under kill-all: its turn would run
+    // with every tool refused and be recorded as a run that did nothing. A
+    // freeze of single tools does not defer it; those tools refuse one by one.
+    if let Err(denied) = stop_refusal(job) {
         let _ = release_job(config, &job.id);
         return (job.id.clone(), false, denied.to_string());
     }
@@ -3522,6 +3542,54 @@ mod tests {
 
         assert!(!success);
         assert!(output.contains("scheduled shell job"), "{output}");
+        assert!(cron::list_runs(&config, &job.id, 10).unwrap().is_empty());
+        let after = cron::get_job(&config, &job.id).unwrap();
+        assert!(after.enabled, "a refused one-shot job must stay enabled");
+        assert!(after.last_status.is_none());
+        assert!(
+            claim_job(&config, &job.id, Utc::now()).unwrap(),
+            "the in-flight lock must be released so the job is claimable again"
+        );
+        release_job(&config, &job.id).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_agent_job_the_stop_refuses_is_deferred_not_consumed() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let at = Utc::now() + ChronoDuration::hours(1);
+        let job = cron::add_agent_job(
+            &config,
+            TEST_AGENT,
+            Some("deferred".into()),
+            Schedule::At { at },
+            "Hello",
+            SessionTarget::Isolated,
+            None,
+            None,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(claim_job(&config, &job.id, Utc::now()).unwrap());
+
+        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(DenyWorkGate);
+        let (_, success, output) = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            gate,
+            execute_and_persist_job(
+                &config,
+                &test_security(&config),
+                TEST_AGENT,
+                &job,
+                "stopped-cron-agent",
+                None,
+            ),
+        )
+        .await;
+
+        assert!(!success);
+        assert!(output.contains("scheduled agent job"), "{output}");
         assert!(cron::list_runs(&config, &job.id, 10).unwrap().is_empty());
         let after = cron::get_job(&config, &job.id).unwrap();
         assert!(after.enabled, "a refused one-shot job must stay enabled");
