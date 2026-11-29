@@ -1652,7 +1652,7 @@ mod tests {
             ..Config::default()
         };
         let listener = tokio::net::UnixListener::bind(socket_path(&config)).unwrap();
-        let server = tokio::spawn(async move {
+        let server = zeroclaw_spawn::spawn!(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut reader = BufReader::new(stream);
             let mut initialize = String::new();
