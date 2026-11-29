@@ -22,7 +22,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
   # Base of the delivery branch (origin/master when the branch was rebased).
-  BASE_SHA: f106c435ff17cb1be7ccda90ad66b89900a24f7e
+  BASE_SHA: 345486aab0207e2b70a85dc229cc19d53cdb468d
 
 jobs:
   check:
