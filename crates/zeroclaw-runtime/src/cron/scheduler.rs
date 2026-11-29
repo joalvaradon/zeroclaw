@@ -3601,6 +3601,57 @@ mod tests {
         release_job(&config, &job.id).unwrap();
     }
 
+    /// A job the stop refuses is put back at selection, quietly: no run, no
+    /// failure log and no `cron_result` event on every poll for as long as the
+    /// stop lasts.
+    #[tokio::test]
+    async fn a_job_the_stop_refuses_is_released_without_an_event() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let at = Utc::now() + ChronoDuration::hours(1);
+        let job = cron::add_agent_job(
+            &config,
+            TEST_AGENT,
+            Some("quiet".into()),
+            Schedule::At { at },
+            "Hello",
+            SessionTarget::Isolated,
+            None,
+            None,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
+        // Without an owner the job would be dropped for that reason, and the
+        // test would pass without the stop having anything to do with it.
+        assert!(resolve_owning_agent(&config, &job).is_some());
+        assert!(claim_job(&config, &job.id, Utc::now()).unwrap());
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let events: EventBroadcast = Some(tx);
+        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(DenyWorkGate);
+        zeroclaw_api::dispatch_gate::with_scoped_gate(
+            gate,
+            process_due_jobs(&config, vec![job.clone()], "quiet-cron", &events, None),
+        )
+        .await;
+
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "a refused job must not be announced on every poll"
+        );
+        assert!(cron::list_runs(&config, &job.id, 10).unwrap().is_empty());
+        assert!(
+            claim_job(&config, &job.id, Utc::now()).unwrap(),
+            "the refused job must be claimable again on the next poll"
+        );
+        release_job(&config, &job.id).unwrap();
+    }
+
     #[tokio::test]
     async fn process_due_jobs_failure_does_not_mark_component_unhealthy() {
         let tmp = TempDir::new().unwrap();

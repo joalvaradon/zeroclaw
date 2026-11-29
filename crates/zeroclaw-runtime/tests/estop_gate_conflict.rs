@@ -40,4 +40,17 @@ fn an_estop_cannot_start_when_another_gate_already_holds_the_slot() {
         error.to_string().contains("another dispatch gate"),
         "{error:#}"
     );
+
+    // Nothing was decided: the failed install must not leave an authority
+    // that the status and engage methods would report as live.
+    assert!(
+        zeroclaw_runtime::security::estop::global().is_none(),
+        "a failed install must not leave an authority set"
+    );
+    let again = install_for_config(&enabled_config(dir.path()))
+        .expect_err("a second call must fail the same way, not return the authority");
+    assert!(
+        again.to_string().contains("another dispatch gate"),
+        "{again:#}"
+    );
 }

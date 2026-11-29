@@ -512,34 +512,35 @@ pub fn global() -> Option<Arc<EstopAuthority>> {
     AUTHORITY.get().and_then(|decided| decided.clone())
 }
 
+/// Serializes the process-wide decision, so the gate is installed and
+/// `AUTHORITY` is set as one step that no other call can interleave with.
+static DECISION: Mutex<()> = Mutex::new(());
+
 /// Create the process-wide authority and install it as the dispatch gate.
+///
+/// `AUTHORITY` is set only after the gate is installed: if the install fails
+/// nothing is decided, so a later call cannot be told that a stop exists that
+/// nothing enforces.
 fn install_global(
     config: &EstopConfig,
     config_dir: &Path,
     otp: Option<OtpValidator>,
-) -> Result<Arc<EstopAuthority>> {
+) -> Result<Option<Arc<EstopAuthority>>> {
+    let _deciding = DECISION.lock();
+    if let Some(decided) = AUTHORITY.get() {
+        return Ok(decided.clone());
+    }
     let authority = Arc::new(EstopAuthority::new(config, config_dir, otp)?);
-    let mut decided_here = false;
-    let decided = AUTHORITY.get_or_init(|| {
-        decided_here = true;
-        Some(Arc::clone(&authority))
-    });
-    let installed = match decided {
-        Some(existing) => Arc::clone(existing),
-        None => authority,
-    };
-    // Only the call that decided the authority installs it. If another gate
-    // already holds the slot, the stop would be reported and never enforced,
-    // so the process must not go on.
-    if decided_here
-        && !zeroclaw_api::dispatch_gate::install(Box::new(SharedGate(Arc::clone(&installed))))
-    {
+    // If another gate already holds the slot, the stop would be reported and
+    // never enforced, so the process must not go on.
+    if !zeroclaw_api::dispatch_gate::install(Box::new(SharedGate(Arc::clone(&authority)))) {
         anyhow::bail!(
             "another dispatch gate is already installed in this process; \
              an emergency stop would be reported but not enforced"
         );
     }
-    Ok(installed)
+    let _ = AUTHORITY.set(Some(Arc::clone(&authority)));
+    Ok(Some(authority))
 }
 
 /// Decide, once per process, whether an emergency-stop authority exists, and
@@ -561,6 +562,7 @@ pub fn install_for_config(
         return Ok(decided.clone());
     }
     if !config.security.estop.enabled {
+        let _deciding = DECISION.lock();
         let decided = AUTHORITY.get_or_init(|| None);
         return Ok(decided.clone());
     }
@@ -580,7 +582,7 @@ pub fn install_for_config(
     } else {
         None
     };
-    install_global(&config.security.estop, config_dir, otp).map(Some)
+    install_global(&config.security.estop, config_dir, otp)
 }
 
 pub fn resolve_state_file_path(config_dir: &Path, state_file: &str) -> PathBuf {
