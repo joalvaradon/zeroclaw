@@ -22,7 +22,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
   # Base of the delivery branch (origin/master when the branch was rebased).
-  BASE_SHA: d4a5d2afdde26bbd2ac0ae67fdd0a756cd12a254
+  BASE_SHA: f106c435ff17cb1be7ccda90ad66b89900a24f7e
 
 jobs:
   check:
@@ -121,6 +121,26 @@ jobs:
         run: cargo test --locked --bin zeroclaw estop
       - name: component estop tests
         run: cargo test --locked --test component estop
+
+  architecture:
+    name: architecture tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: ./.github/actions/rust-cache
+        with:
+          use-blacksmith: 'false'
+          cache-on-failure: true
+          shared-key: verify-9390
+      - name: Install system dependencies
+        run: bash scripts/ci/apt_install.sh libudev-dev ripgrep mold expect python3 libasound2-dev jq
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: architecture tests (whole binary)
+        run: cargo test --locked --test architecture
 
   generated:
     name: generated files (openrpc, fluent)
