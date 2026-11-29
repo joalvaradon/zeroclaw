@@ -142,6 +142,82 @@ jobs:
       - name: architecture tests (whole binary)
         run: cargo test --locked --test architecture
 
+  cli-output:
+    name: real CLI output (evidence only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: ./.github/actions/rust-cache
+        with:
+          use-blacksmith: 'false'
+          cache-on-failure: true
+          shared-key: verify-9390
+      - name: Install system dependencies
+        run: bash scripts/ci/apt_install.sh libudev-dev ripgrep mold expect python3 libasound2-dev jq
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: build the binary
+        run: cargo build --locked --bin zeroclaw
+      - name: zeroclaw estop against a real daemon (output is the evidence)
+        run: |
+          BIN="$PWD/target/debug/zeroclaw"
+          D="$(mktemp -d)"
+          PORT="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
+          cat > "$D/config.toml" <<EOF
+          schema_version = 4
+          locale = "en"
+
+          [gateway]
+          port = $PORT
+          require_pairing = false
+
+          [security.otp]
+          enabled = false
+
+          [security.estop]
+          enabled = true
+          require_otp_to_resume = false
+          state_file = '$D/estop-state.json'
+          EOF
+          run() {
+            echo "\$ zeroclaw $*"
+            env LC_ALL=C TERM=dumb RUST_LOG=off "$BIN" --config-dir "$D" "$@" 2>&1
+            echo "[exit $?]"
+            echo
+          }
+          echo "=== no daemon running ==="
+          run estop status
+          run estop --level kill-all
+          echo "=== commands that run tools outside the daemon, estop enabled ==="
+          run agent --agent default
+          run gateway restart
+          run eval run
+          echo "=== a real daemon ==="
+          env LC_ALL=C TERM=dumb RUST_LOG=off "$BIN" --config-dir "$D" daemon --host 127.0.0.1 --port "$PORT" --allow-degraded-security > "$D/daemon.out" 2>&1 &
+          DPID=$!
+          UP=0
+          for _ in $(seq 1 120); do
+            if env LC_ALL=C RUST_LOG=off "$BIN" --config-dir "$D" estop status > /dev/null 2>&1; then UP=1; break; fi
+            sleep 1
+          done
+          if [ "$UP" != 1 ]; then echo "daemon never answered"; cat "$D/daemon.out"; kill "$DPID" 2>/dev/null; exit 1; fi
+          run estop status
+          run estop --level kill-all
+          run estop status
+          run estop resume
+          run estop status
+          run estop --level tool-freeze --tool shell
+          run estop status
+          run estop resume --tool shell
+          run estop --level network-kill
+          kill "$DPID" 2>/dev/null
+          wait "$DPID" 2>/dev/null
+          echo "=== daemon stopped ==="
+          run estop status
+
   generated:
     name: generated files (openrpc, fluent)
     runs-on: ubuntu-latest
