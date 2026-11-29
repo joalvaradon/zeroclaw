@@ -16843,9 +16843,10 @@ fn hydrate_session_transcript(
             return Err(HydrationFailed);
         }
     };
-    // Structural check made BEFORE the cap below can remove it: whether the
-    // loaded transcript's leading message is physically the synthetic
-    // marker the durable flag says is present.
+    // Text check made BEFORE the cap below can remove the leading message:
+    // whether the loaded transcript's leading message is the synthetic marker.
+    // Only the legacy (`None`) inference below uses it; a recorded flag is
+    // reconciled structurally from `truncated` alone.
     let marker_present_pre_drain = msgs.first().is_some_and(|first| {
         first.role == "user"
             && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&first.content)
@@ -16891,7 +16892,7 @@ fn hydrate_session_transcript(
     };
 
     let crumb_present = match durable_crumb {
-        Some(true) => !(truncated && marker_present_pre_drain),
+        Some(true) => !truncated,
         Some(false) => false,
         None => marker_present_post_cap,
     };
