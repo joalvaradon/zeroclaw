@@ -163,6 +163,7 @@ jobs:
         run: cargo build --locked --bin zeroclaw
       - name: zeroclaw estop against a real daemon (output is the evidence)
         run: |
+          set +e   # the commands below are expected to exit non-zero
           BIN="$PWD/target/debug/zeroclaw"
           D="$(mktemp -d)"
           PORT="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
