@@ -1,9 +1,10 @@
 name: Verify hydration breadcrumb flag
 
 # Temporary verification run on the contributor's fork. Not part of the pull
-# request: the delivery branch does not carry this file. Runs only the channel
-# hydration tests on a GitHub-hosted runner, with the toolchain and system
-# dependencies the upstream Quality Gate uses.
+# request: the delivery branch does not carry this file. Runs the channel
+# hydration tests, the whole zeroclaw-channels lib suite, rustfmt and clippy
+# on GitHub-hosted runners, with the toolchain, system dependencies and clippy
+# script the upstream Quality Gate uses.
 
 on:
   push:
@@ -45,3 +46,59 @@ jobs:
         run: git log -1 --format='%H %s'
       - name: hydration tests (new and existing)
         run: cargo test --locked -p zeroclaw-channels --lib -- --test-threads=1 hydration_
+
+  channels-lib:
+    name: zeroclaw-channels full lib suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: ./.github/actions/rust-cache
+        with:
+          use-blacksmith: 'false'
+          cache-on-failure: true
+          shared-key: verify-hydration
+      - name: Install system dependencies
+        run: bash scripts/ci/apt_install.sh libudev-dev ripgrep mold expect python3 libasound2-dev jq
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: zeroclaw-channels --lib (all tests)
+        run: cargo test --locked -p zeroclaw-channels --lib -- --test-threads=1
+
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy (workspace, ci-all)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+          components: clippy
+      - uses: ./.github/actions/rust-cache
+        with:
+          use-blacksmith: 'false'
+          cache-on-failure: true
+          shared-key: verify-hydration-clippy
+      - name: Install system dependencies
+        run: bash scripts/ci/apt_install.sh libudev-dev ripgrep
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: Clippy
+        run: >
+          bash scripts/ci/run_clippy.sh --scope workspace
+          --summary-title "Lint diagnostics" --log-name cargo-clippy.log
