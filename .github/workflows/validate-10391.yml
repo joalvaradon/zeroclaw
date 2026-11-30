@@ -75,6 +75,8 @@ jobs:
       - run: mkdir -p web/dist && touch web/dist/.gitkeep
       - name: "tools::delegate (lib)"
         run: "cargo test --locked -p zeroclaw-runtime --lib tools::delegate:: -- --test-threads=1"
+      - name: "cron (lib): the write path, the scheduler and the cron tools"
+        run: "cargo test --locked -p zeroclaw-runtime --lib cron -- --test-threads=1"
       - name: "tools::tests (lib)"
         run: "cargo test --locked -p zeroclaw-runtime --lib tools::tests:: -- --test-threads=1"
       - name: bounded_delegate_* (integration)
