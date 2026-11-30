@@ -400,6 +400,30 @@ impl Tool for SpawnSubagentTool {
         });
         let parent_alias = subagent_ctx.parent_alias.clone();
 
+        // Carry the ceiling into the child's own assembly. `agent::run`
+        // threads this into `ScopedAssembly::caller_allowed`, which only ever
+        // narrows and reaches the built-in filter, the MCP access policy and
+        // the post-assembly registrations alike. Without it the child is
+        // rebuilt from the target's own profile and recovers whatever the
+        // delegation was supposed to have taken away. Resolved before the
+        // supervision row exists: a refusal after it would leave that row
+        // `Running` until the process restarts.
+        let allowed_tools = match self.caller_ceiling.as_ref() {
+            None => None,
+            Some(cell) => match cell.get() {
+                Some(names) => Some(names.clone()),
+                None => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(crate::i18n::get_required_cli_string(
+                            "bounded-ceiling-spawn-unpublished",
+                        )),
+                    });
+                }
+            },
+        };
+
         let cp_task_id = run_id.clone();
         if let Some(cp) = crate::control_plane::control_plane() {
             let _ = cp
@@ -424,28 +448,6 @@ impl Tool for SpawnSubagentTool {
                 })
                 .await;
         }
-
-        // Carry the ceiling into the child's own assembly. `agent::run`
-        // threads this into `ScopedAssembly::caller_allowed`, which only ever
-        // narrows and reaches the built-in filter, the MCP access policy and
-        // the post-assembly registrations alike. Without it the child is
-        // rebuilt from the target's own profile and recovers whatever the
-        // delegation was supposed to have taken away.
-        let allowed_tools = match self.caller_ceiling.as_ref() {
-            None => None,
-            Some(cell) => match cell.get() {
-                Some(names) => Some(names.clone()),
-                None => {
-                    return Ok(ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(crate::i18n::get_required_cli_string(
-                            "bounded-ceiling-spawn-unpublished",
-                        )),
-                    });
-                }
-            },
-        };
 
         // A bound parent passes its capabilities and principal to the child,
         // so the child cannot reach a provider or memory store the parent's
@@ -1136,6 +1138,66 @@ mod tests {
         assert!(
             err.to_string().contains("subagent timed out after 1s"),
             "unexpected error: {err}"
+        );
+    }
+
+    /// A ceiling the registry never sealed makes the spawn fail closed with the
+    /// catalog text. A sealed one is the control: the same call is not refused
+    /// for that reason (it may still fail later, with no provider configured).
+    #[tokio::test]
+    async fn an_unsealed_ceiling_refuses_the_spawn_and_a_sealed_one_does_not() {
+        let build = |ceiling: Arc<std::sync::OnceLock<Vec<String>>>| {
+            SpawnSubagentTool::new(
+                Arc::new(config_with_agent("alpha")),
+                "alpha",
+                Arc::new(SecurityPolicy::default()),
+            )
+            .with_caller_ceiling(Some(ceiling))
+        };
+        let refusal = crate::i18n::get_required_cli_string("bounded-ceiling-spawn-unpublished");
+
+        let unsealed = build(Arc::new(std::sync::OnceLock::new()))
+            .execute(json!({ "prompt": "hello" }))
+            .await
+            .expect("execute returns Ok with a structured failure");
+        assert!(!unsealed.success);
+        assert_eq!(unsealed.error.as_deref(), Some(refusal.as_str()));
+
+        let sealed_cell = Arc::new(std::sync::OnceLock::new());
+        sealed_cell
+            .set(vec!["calculator".to_string()])
+            .expect("a fresh cell takes a value");
+        let sealed = build(sealed_cell)
+            .execute(json!({ "prompt": "hello" }))
+            .await
+            .expect("execute returns Ok");
+        assert_ne!(
+            sealed.error.as_deref(),
+            Some(refusal.as_str()),
+            "a sealed ceiling must not be refused as unpublished"
+        );
+    }
+
+    /// The refusal above must come before the supervision row exists: a return
+    /// placed after `control_plane().store.create(..)` and before the status
+    /// mirror leaves that row `Running`. The control plane is a process-global
+    /// that unit tests must not install, so the order is pinned on the source.
+    #[test]
+    fn the_ceiling_is_resolved_before_the_control_plane_row_is_created() {
+        let source = include_str!("spawn_subagent.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("the file has a test module");
+        let refusal = production
+            .find("bounded-ceiling-spawn-unpublished")
+            .expect("the refusal is in the production code");
+        let row = production
+            .find("crate::control_plane::control_plane()")
+            .expect("the row is created in the production code");
+        assert!(
+            refusal < row,
+            "the unpublished-ceiling refusal must precede the control-plane row"
         );
     }
 }
