@@ -356,9 +356,9 @@ jobs:
             $code = $LASTEXITCODE
             Write-Host $out
             Write-Host "[exit $code]"
-            if ($code -ne $expectExit) { $failures.Add("$label: exit $code, expected $expectExit") }
+            if ($code -ne $expectExit) { $failures.Add("${label}: exit $code, expected $expectExit") }
             foreach ($needle in $expectText) {
-              if (-not $out.Contains($needle)) { $failures.Add("$label: output lacks '$needle'") }
+              if (-not $out.Contains($needle)) { $failures.Add("${label}: output lacks '$needle'") }
             }
           }
           $daemon = Start-Process -FilePath $bin -PassThru -NoNewWindow `
