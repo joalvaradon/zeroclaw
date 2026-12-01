@@ -182,3 +182,4 @@ jobs:
             exit 1
           }
           Write-Host 'all expectations met'
+          exit 0
