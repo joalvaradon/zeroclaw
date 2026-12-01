@@ -1,0 +1,88 @@
+name: Windows mutations 9390
+
+# Temporary verification for the estop phase-1 branch, run on the contributor's
+# fork. Not part of the pull request. Each mutant neutralizes one correction in
+# the Windows code; the negative-path script (.ci/windows_negative_9390.ps1)
+# must then fail with the message named for it. The control runs the script on
+# the unmutated tree and must pass.
+
+on:
+  push:
+    branches: ["ci/9390-windows-mutaciones"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  windows:
+    name: ${{ matrix.id }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        id:
+          - control
+          - win-sid-comparison-always-true
+          - win-trust-check-removed
+          - win-identification-level-removed
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: ./.github/actions/rust-cache
+        with:
+          use-blacksmith: 'false'
+          cache-on-failure: true
+          shared-key: verify-9390-windows
+      - name: Create an empty web/dist
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force web\dist | Out-Null
+          New-Item -ItemType File -Force web\dist\.gitkeep | Out-Null
+      - name: apply the mutation
+        if: matrix.id != 'control'
+        shell: pwsh
+        run: |
+          python .ci/mutate_windows_9390.py check
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $expect = (python .ci/mutate_windows_9390.py apply "${{ matrix.id }}")
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Set-Content -Path (Join-Path $env:RUNNER_TEMP 'expect.txt') -Value $expect -NoNewline
+          git --no-pager diff -U1
+      - name: build the binary
+        shell: pwsh
+        run: |
+          cargo build --locked --bin zeroclaw 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'build.txt')
+          if ($LASTEXITCODE -ne 0) { Write-Host 'INVALID MUTANT: it does not build'; exit 1 }
+      - name: prepare a shared directory and a second local user
+        shell: pwsh
+        run: ./.ci/windows_prepare_9390.ps1
+      - name: run the negative-path script
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'negative.txt'
+          & ./.ci/windows_negative_9390.ps1 *>&1 | Tee-Object -FilePath $out
+          $code = $LASTEXITCODE
+          Write-Host "[script exit $code]"
+          if ('${{ matrix.id }}' -eq 'control') {
+            if ($code -eq 0) { Write-Host 'CONTROL OK: the script passes on the unmutated tree'; exit 0 }
+            Write-Host 'CONTROL FAILED: the script fails on the unmutated tree'; exit 1
+          }
+          $expect = Get-Content (Join-Path $env:RUNNER_TEMP 'expect.txt') -Raw
+          if ($code -eq 0) { Write-Host 'SURVIVED: the script passed with the correction neutralized'; exit 1 }
+          if ((Get-Content $out -Raw).Contains($expect)) { Write-Host "KILLED: the script failed with '$expect'"; exit 0 }
+          Write-Host "The script failed, but not with the message named for this correction ('$expect')"
+          exit 1
