@@ -27,8 +27,7 @@ M = [
     dict(
         id="win-impersonation-level-allowed",
         old="            .security_qos_flags(0x0010_0000 | 0x0001_0000)\n            .open(name.as_ref())",
-        new="            .security_qos_flags(0x0010_0000 | 0x0002_0000)
-            .open(name.as_ref())",
+        new="            .security_qos_flags(0x0010_0000 | 0x0002_0000)\n            .open(name.as_ref())",
         expect="the client did not limit the server to identification",
     ),
 ]
