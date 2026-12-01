@@ -51,6 +51,15 @@ try {
             if ($null -eq $line) { Note "conn$n closed"; break }
             Note "conn$n recv $line"
             $request = $line | ConvertFrom-Json
+            # What the client allowed this server to do with its identity: a client
+            # that asked for identification only cannot be impersonated.
+            $script:level = 'unknown'
+            try {
+                $current.RunAsClient([System.IO.Pipes.PipeStreamImpersonationWorker]{
+                    $script:level = [string][System.Security.Principal.WindowsIdentity]::GetCurrent().ImpersonationLevel
+                })
+            } catch { $script:level = 'error ' + $_.Exception.Message }
+            Note "conn$n impersonation $script:level"
             $reply = @{
                 jsonrpc = '2.0'
                 id      = $request.id
