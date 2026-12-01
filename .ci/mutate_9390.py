@@ -54,6 +54,14 @@ mutation(
     "run_agent_job_with_capabilities_is_refused_by_the_stop",
 )
 mutation(
+    "cron-selection-ignores-the-stop",
+    f"{RT}/cron/scheduler.rs",
+    "    due_jobs_where(config, now, |job| stop_refusal(job).is_ok())",
+    "    due_jobs_where(config, now, |_| true)",
+    f"{LIB} cron::scheduler",
+    "a_job_the_stop_refuses_does_not_hold_a_max_tasks_slot",
+)
+mutation(
     "sop-marker-written-before-the-gate",
     f"{RT}/sop/capability/registry.rs",
     "        zeroclaw_api::dispatch_gate::check_work(&format!(\"SOP capability '{id}'\"))?;\n        on_admitted()?;",
@@ -96,26 +104,42 @@ mutation(
 mutation(
     "cli-token-sent-with-the-first-handshake",
     f"{RT}/rpc/local.rs",
-    "    let mut stream = match connect_initialized(path, None, trusted).await {",
-    "    let mut stream = match connect_initialized(path, credential.clone().as_ref(), trusted).await {",
+    "    let mut stream = match connect_initialized(path, None, otp_present, trusted).await {",
+    "    let mut stream = match connect_initialized(path, credential.clone().as_ref(), true, trusted).await {",
     f"{LIB} rpc::local",
     "the_token_is_not_sent_when_the_first_handshake_is_admitted",
 )
 mutation(
     "cli-trust-check-removed",
     f"{RT}/rpc/local.rs",
-    "    if credential.is_some() && !trusted(&stream).unwrap_or(false) {",
-    "    if false && credential.is_some() && !trusted(&stream).unwrap_or(false) {",
+    "    if verify_server {\n        match trusted(&stream) {",
+    "    if false && verify_server {\n        match trusted(&stream) {",
     f"{LIB} rpc::local",
     "a_server_that_is_not_this_users_never_receives_the_token",
 )
 mutation(
     "cli-unidentified-server-trusted",
     f"{RT}/rpc/local.rs",
-    "    if credential.is_some() && !trusted(&stream).unwrap_or(false) {",
-    "    if credential.is_some() && !trusted(&stream).unwrap_or(true) {",
+    "            Err(source) => {\n                return Err(LocalRpcCallError::ServerNotIdentified {\n                    path: path.to_path_buf(),\n                    source,\n                });\n            }",
+    "            Err(_) => {}",
     f"{LIB} rpc::local",
     "a_server_that_cannot_be_identified_never_receives_the_token",
+)
+mutation(
+    "cli-unidentified-reported-as-untrusted",
+    f"{RT}/rpc/local.rs",
+    "                return Err(LocalRpcCallError::ServerNotIdentified {\n                    path: path.to_path_buf(),\n                    source,\n                });",
+    "                let _ = source;\n                return Err(LocalRpcCallError::UntrustedServer {\n                    path: path.to_path_buf(),\n                });",
+    f"{LIB} rpc::local",
+    "a_server_that_cannot_be_identified_never_receives_the_token",
+)
+mutation(
+    "cli-otp-not-held-to-the-trust-check",
+    f"{RT}/rpc/local.rs",
+    "    let otp_present = params.get(\"otp\").is_some_and(|code| !code.is_null());",
+    "    let otp_present = false;",
+    f"{LIB} rpc::local",
+    "an_otp_is_not_sent_to_a_server_that_is_not_this_users",
 )
 mutation(
     "daemon-dispatch-ignores-the-stop",
