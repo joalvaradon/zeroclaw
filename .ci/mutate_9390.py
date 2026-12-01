@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Mutations of the estop phase-1 branch, for the verification workflow only.
+
+Each mutation neutralizes one correction by replacing one exact text, and names
+the test that must then fail. Usage:
+  mutate_9390.py list                 print the mutation ids as JSON (matrix)
+  mutate_9390.py check                assert every anchor occurs exactly once
+  mutate_9390.py apply <id>           apply one mutation in the working tree
+"""
+import json
+import sys
+
+RT = "crates/zeroclaw-runtime/src"
+LIB = "cargo test --locked -p zeroclaw-runtime --lib -- --test-threads=1"
+COMPONENT = "cargo test --locked --test component"
+
+M = []
+
+
+def mutation(mid, file, old, new, cmd, expect):
+    M.append(dict(id=mid, file=file, old=old, new=new, cmd=cmd, expect=expect))
+
+
+mutation(
+    "cron-agent-attempt-not-asked",
+    f"{RT}/cron/scheduler.rs",
+    "        if let Err(denied) = stop_refusal(job) {\n            return if attempt == 0 {",
+    "        if let Err(denied) = Ok::<(), zeroclaw_api::dispatch_gate::DispatchDenied>(()) {\n            return if attempt == 0 {",
+    f"{LIB} cron::scheduler",
+    "an_agent_attempt_the_stop_refuses_is_a_deferral_not_a_run",
+)
+mutation(
+    "cron-deferral-persisted-as-a-run",
+    f"{RT}/cron/scheduler.rs",
+    "        JobRun::Stopped(_) => {\n            defer_job(&effective_config, job);\n            return None;\n        }",
+    "        JobRun::Stopped(refusal) => (false, refusal),",
+    f"{LIB} cron::scheduler",
+    "a_stop_engaged_before_the_first_attempt_defers_the_job_quietly",
+)
+mutation(
+    "cron-refused-retry-treated-as-deferral",
+    f"{RT}/cron/scheduler.rs",
+    "            return if attempt == 0 {",
+    "            return if true {",
+    f"{LIB} cron::scheduler",
+    "a_retry_the_stop_refuses_reports_the_attempt_that_did_run",
+)
+mutation(
+    "cron-public-agent-entry-not-gated",
+    f"{RT}/cron/scheduler.rs",
+    "    if let Err(denied) = stop_refusal(job) {\n        return (false, denied.to_string());\n    }\n",
+    "",
+    f"{LIB} cron::scheduler",
+    "run_agent_job_with_capabilities_is_refused_by_the_stop",
+)
+mutation(
+    "sop-marker-written-before-the-gate",
+    f"{RT}/sop/capability/registry.rs",
+    "        zeroclaw_api::dispatch_gate::check_work(&format!(\"SOP capability '{id}'\"))?;\n        on_admitted()?;",
+    "        on_admitted()?;\n        zeroclaw_api::dispatch_gate::check_work(&format!(\"SOP capability '{id}'\"))?;",
+    f"{LIB} forge_comment execute_step_admitted admission_callback",
+    "forge_comment_refused_by_the_stop_leaves_no_attempt_marker",
+)
+mutation(
+    "sop-admission-callback-skipped",
+    f"{RT}/sop/capability/registry.rs",
+    "        on_admitted()?;\n        let result = capability.execute(ctx, input)?;",
+    "        let _ = on_admitted;\n        let result = capability.execute(ctx, input)?;",
+    f"{LIB} forge_comment execute_step_admitted admission_callback",
+    "a_refused_admission_callback_stops_the_capability_before_it_runs",
+)
+mutation(
+    "estop-salvage-disabled",
+    f"{RT}/security/estop.rs",
+    "                    state.revision = salvage_revision(&String::from_utf8_lossy(&raw));",
+    "                    state.revision = 0;",
+    f"{LIB} security::estop",
+    "an_unparsable_state_file_keeps_its_revision_when_it_names_one",
+)
+mutation(
+    "estop-recovery-does-not-advance-the-revision",
+    f"{RT}/security/estop.rs",
+    "        // Never reuse a revision that an earlier process may have handed out.\n        state.revision = state.revision.saturating_add(1);",
+    "        // (mutation) the recovery revision is not advanced",
+    f"{LIB} security::estop",
+    "revision_is_monotonic_and_survives_restart",
+)
+mutation(
+    "estop-startup-rewrites-the-state-file",
+    f"{RT}/security/estop.rs",
+    "        if fail_closed && let Err(error) = persist(&state_path, &state) {",
+    "        if let Err(error) = persist(&state_path, &state) {",
+    f"{LIB} security::estop",
+    "restarts_that_change_nothing_hand_out_the_same_number_for_the_same_contents",
+)
+mutation(
+    "cli-token-sent-with-the-first-handshake",
+    f"{RT}/rpc/local.rs",
+    "    let mut stream = match connect_initialized(path, None, trusted).await {",
+    "    let mut stream = match connect_initialized(path, credential.clone().as_ref(), trusted).await {",
+    f"{LIB} rpc::local",
+    "the_token_is_not_sent_when_the_first_handshake_is_admitted",
+)
+mutation(
+    "cli-trust-check-removed",
+    f"{RT}/rpc/local.rs",
+    "    if credential.is_some() && !trusted(&stream).unwrap_or(false) {",
+    "    if false && credential.is_some() && !trusted(&stream).unwrap_or(false) {",
+    f"{LIB} rpc::local",
+    "a_server_that_is_not_this_users_never_receives_the_token",
+)
+mutation(
+    "cli-unidentified-server-trusted",
+    f"{RT}/rpc/local.rs",
+    "    if credential.is_some() && !trusted(&stream).unwrap_or(false) {",
+    "    if credential.is_some() && !trusted(&stream).unwrap_or(true) {",
+    f"{LIB} rpc::local",
+    "a_server_that_cannot_be_identified_never_receives_the_token",
+)
+mutation(
+    "daemon-dispatch-ignores-the-stop",
+    f"{RT}/cron/scheduler.rs",
+    "fn stop_refusal(job: &CronJob) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {\n    match job.job_type {",
+    "fn stop_refusal(job: &CronJob) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {\n    if true {\n        return Ok(());\n    }\n    match job.job_type {",
+    f"{COMPONENT} estop_daemon",
+    "a_stop_the_cli_acknowledged_governs_the_daemons_own_dispatch_and_survives_restart",
+)
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "list":
+        print(json.dumps([m["id"] for m in M]))
+        return 0
+    if cmd == "check":
+        bad = 0
+        for m in M:
+            text = open(m["file"], encoding="utf-8", newline="").read()
+            n = text.count(m["old"])
+            if n != 1:
+                print(f"{m['id']}: anchor occurs {n} times in {m['file']}")
+                bad += 1
+        print("anchors ok" if not bad else f"{bad} bad anchors")
+        return 1 if bad else 0
+    if cmd == "apply" and len(sys.argv) == 3:
+        m = next(x for x in M if x["id"] == sys.argv[2])
+        text = open(m["file"], encoding="utf-8", newline="").read()
+        assert text.count(m["old"]) == 1, f"anchor of {m['id']} is not unique"
+        open(m["file"], "w", encoding="utf-8", newline="").write(text.replace(m["old"], m["new"], 1))
+        print(json.dumps({"cmd": m["cmd"], "expect": m["expect"]}))
+        return 0
+    print(__doc__)
+    return 2
+
+
+sys.exit(main())
