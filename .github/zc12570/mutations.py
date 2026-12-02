@@ -209,7 +209,7 @@ MUTATIONS = {
                 "        Err(TryLockError::Error(_)) => {}",
             )
         ],
-        ["(no test can make try_lock fail with an error: a known gap)"],
+        ["a_file_that_cannot_be_locked_is_kept_and_reported"],
     ),
     "N3": (
         "no comparison of the opened file with what the name points at",
@@ -249,7 +249,7 @@ MUTATIONS = {
     ),
     "N6": (
         "the producer takes no lock",
-        [(GUARD, "        if holder.try_lock().is_ok() {", "        if false {")],
+        [(GUARD, "        if try_lock_file(&holder).is_ok() {", "        if false {")],
         ["a_staged_temp_is_locked_while_its_guard_lives_and_free_after"],
     ),
     "N7": (
