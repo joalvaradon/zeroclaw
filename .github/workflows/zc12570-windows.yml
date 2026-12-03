@@ -141,8 +141,14 @@ jobs:
           # The selector script is read from the change tree; the base tree may
           # not have the same script, so fetch it from the commit under test.
           git show "${{ github.sha }}:scripts/ci/windows_test_scope.py" > "$RUNNER_TEMP/scope.py"
-          python3 "$RUNNER_TEMP/scope.py" --package-args-json "$PACKAGES_JSON" > "$RUNNER_TEMP/args"
-          mapfile -t package_args < "$RUNNER_TEMP/args"
+          if [[ "$PACKAGES_JSON" == "[]" ]]; then
+            # In mode=full the selector gives no package list and the script
+            # rejects an empty one (exit 2). Only this crate is under test here.
+            package_args=(-p zeroclaw-log)
+          else
+            python3 "$RUNNER_TEMP/scope.py" --package-args-json "$PACKAGES_JSON" > "$RUNNER_TEMP/args"
+            mapfile -t package_args < "$RUNNER_TEMP/args"
+          fi
           echo "args: ${package_args[*]}"
           set +e
           cargo nextest run --locked --no-fail-fast "${package_args[@]}" 2>&1 | tee "$RUNNER_TEMP/nextest.log"
