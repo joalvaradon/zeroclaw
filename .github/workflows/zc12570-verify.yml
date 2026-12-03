@@ -94,5 +94,9 @@ jobs:
             --scope workspace \
             --summary-title "Lint diagnostics" \
             --log-name cargo-clippy.log
+      - name: Orphan Rust sources gate (reads the dep-info the Clippy above writes)
+        run: |
+          python3 scripts/ci/orphan_rust_sources_gate_test.py
+          python3 scripts/ci/orphan_rust_sources_gate.py
       - name: Rustdoc warnings gate
         run: cargo doc --no-deps --workspace --exclude zeroclaw-desktop
