@@ -56,7 +56,7 @@ jobs:
       - name: the library tests the mutants are judged by
         run: >
           cargo test --locked -p zeroclaw-runtime --lib -- --test-threads=1
-          cron::scheduler forge_comment execute_step_admitted admission_callback
+          cron::scheduler forge_comment execute_step_admitted admission_callback the_estop_snapshot_on_the_wire
           security::estop rpc::local
       - name: the daemon test the last mutant is judged by
         run: cargo test --locked --test component estop_daemon

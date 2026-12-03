@@ -201,6 +201,32 @@ mutation(
 )
 
 
+mutation(
+    "rpc-estop-write-error-shown-to-everyone",
+    f"{RT}/rpc/dispatch.rs",
+    '            snapshot.persist_error.as_ref().map(|_| String::new())',
+    '            snapshot.persist_error.clone()',
+    f"{LIB} the_estop_snapshot_on_the_wire",
+    "the_estop_snapshot_on_the_wire_carries_the_revision_and_whether_it_is_durable",
+)
+mutation(
+    "rpc-estop-snapshot-always-durable",
+    f"{RT}/rpc/dispatch.rs",
+    '            "durable": snapshot.durable,\n            "persist_error": persist_error,',
+    '            "durable": true,\n            "persist_error": persist_error,',
+    f"{LIB} the_estop_snapshot_on_the_wire",
+    "the_estop_snapshot_on_the_wire_carries_the_revision_and_whether_it_is_durable",
+)
+mutation(
+    "cli-ignores-a-stop-that-was-not-saved",
+    "src/main.rs",
+    '    let durable = result["durable"].as_bool().unwrap_or(false);',
+    '    let durable = true;',
+    f"{COMPONENT} an_engage_the_daemon_could_not_save",
+    "an_engage_the_daemon_could_not_save_is_live_and_acknowledged_as_not_durable",
+)
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "list":
