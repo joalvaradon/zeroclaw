@@ -211,6 +211,11 @@ jobs:
         env:
           ZEROCLAW_NO_SHELL_SMOKE_IMAGE: zeroclaw-verify:without-fix
         run: |
+          # The old tree predates config schema 4 and rejects it as malformed;
+          # the control only needs the fixture to load, so downgrade this
+          # runner-local copy. The delivery script is unchanged.
+          sed -i 's/^schema_version = 4$/schema_version = 3/' scripts/ci/smoke_release_image_no_shell.sh
+          grep -q '^schema_version = 3$' scripts/ci/smoke_release_image_no_shell.sh
           set +e
           bash scripts/ci/smoke_release_image_no_shell.sh 2>&1 | tee smoke.out
           rc=${PIPESTATUS[0]}
