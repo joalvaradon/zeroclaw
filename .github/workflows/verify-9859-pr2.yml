@@ -1,0 +1,121 @@
+name: Verify 9859 release-image smoke
+
+# Temporary verification for the shell-free release image smoke, run on the
+# contributor's fork to see the smoke on a hosted runner with the production
+# Dockerfile. Not part of the pull request: the delivery branch does not carry
+# this file.
+
+on:
+  push:
+    branches: ["ci/9859-verificacion"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # origin/master commit that still predates the shell-absence fix: its
+  # crates/zeroclaw-config/src/platform/native.rs has no probe_proves_absent
+  # and no shell_is_absent.
+  BASE_WITHOUT_FIX: 9dbb57231f48e26fee56243de4f7845924ce4f04
+
+jobs:
+  hygiene:
+    name: repo gates on the delivery files
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install ripgrep
+        run: bash scripts/ci/apt_install.sh ripgrep
+      - name: Comment hygiene gate
+        run: |
+          bash scripts/ci/comment_hygiene_gate.test.sh
+          bash scripts/ci/comment_hygiene_gate.sh
+      - name: Container build inputs gate
+        run: |
+          bash scripts/ci/container_build_inputs_gate.test.sh
+          bash scripts/ci/container_build_inputs_gate.sh
+      - name: Syntax of the new scripts
+        run: |
+          bash -n scripts/ci/smoke_release_image_no_shell.sh
+          python3 -I -c "import ast;ast.parse(open('scripts/ci/mock_chat_server.py').read())"
+      - name: shellcheck (informational)
+        continue-on-error: true
+        run: |
+          command -v shellcheck
+          shellcheck scripts/ci/smoke_release_image_no_shell.sh
+
+  smoke-with-fix:
+    name: smoke passes on the image built from this branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - name: Build the root Dockerfile (last stage = distroless release)
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          load: true
+          platforms: linux/amd64
+          tags: zeroclaw-verify:with-fix
+      - name: Smoke
+        env:
+          ZEROCLAW_NO_SHELL_SMOKE_IMAGE: zeroclaw-verify:with-fix
+        run: bash scripts/ci/smoke_release_image_no_shell.sh
+
+  smoke-without-fix:
+    name: smoke fails on an image built before the fix (negative control)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout the tree that predates the fix
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ env.BASE_WITHOUT_FIX }}
+      - name: Checkout this branch to take the smoke scripts from it
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: branch
+      - name: Overlay the smoke scripts onto the old tree
+        run: |
+          cp branch/scripts/ci/smoke_release_image_no_shell.sh scripts/ci/
+          cp branch/scripts/ci/mock_chat_server.py scripts/ci/
+          if grep -q 'probe_proves_absent\|fn shell_is_absent' crates/zeroclaw-config/src/platform/native.rs; then
+            echo "::error::the old tree already contains the shell-absence fix"
+            exit 1
+          fi
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - name: Build the old root Dockerfile
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          load: true
+          platforms: linux/amd64
+          tags: zeroclaw-verify:without-fix
+      - name: Smoke must fail for the expected reason
+        env:
+          ZEROCLAW_NO_SHELL_SMOKE_IMAGE: zeroclaw-verify:without-fix
+        run: |
+          set +e
+          bash scripts/ci/smoke_release_image_no_shell.sh 2>&1 | tee smoke.out
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::the smoke passed on an image without the fix"
+            exit 1
+          fi
+          if ! grep -q 'the agent offered shell-dependent tools to the model' smoke.out; then
+            echo "::error::the smoke failed, but not for the expected reason"
+            exit 1
+          fi
+          echo "negative control ok: smoke failed with exit code $rc for the expected reason"
