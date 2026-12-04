@@ -130,7 +130,8 @@ if not requests:
     sys.exit("the stand-in provider received no chat request")
 names = [
     (tool.get("function") or {}).get("name") or tool.get("name")
-    for tool in requests[0].get("tools") or []
+    for request in requests
+    for tool in request.get("tools") or []
 ]
 if "file_read" not in names:
     sys.exit(f"positive control failed: no ordinary tools were offered: {names}")

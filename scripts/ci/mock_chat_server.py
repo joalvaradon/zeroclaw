@@ -2,8 +2,7 @@
 """Minimal chat-completions server for container smoke tests.
 
 Answers `POST /v1/chat/completions` (OpenAI wire format, which the `ollama`
-provider family speaks) and `POST /api/chat` (Ollama wire format) with a fixed
-assistant message, and appends every chat request body to a JSON-lines file so
+provider family speaks) with a fixed assistant message, and appends every chat request body to a JSON-lines file so
 the caller can assert on what the agent sent (for example, which tools it
 offered). Answers `GET /api/tags` and `GET /v1/models` so callers can probe
 readiness. Every request line (`METHOD PATH`) is also appended to
@@ -14,10 +13,13 @@ Usage: mock_chat_server.py <port> <request-log> <reply-text>
 
 import json
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 def make_handler(request_log, reply_text):
+    write_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def _send_json(self, status, payload):
             body = json.dumps(payload).encode()
@@ -28,7 +30,7 @@ def make_handler(request_log, reply_text):
             self.wfile.write(body)
 
         def _note(self):
-            with open(request_log + ".paths", "a", encoding="utf-8") as paths:
+            with write_lock, open(request_log + ".paths", "a", encoding="utf-8") as paths:
                 paths.write(f"{self.command} {self.path}\n")
 
         def do_GET(self):
@@ -44,7 +46,7 @@ def make_handler(request_log, reply_text):
             self._note()
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length)
-            if self.path not in ("/v1/chat/completions", "/api/chat"):
+            if self.path != "/v1/chat/completions":
                 self._send_json(404, {"error": "not found"})
                 return
             try:
@@ -52,21 +54,9 @@ def make_handler(request_log, reply_text):
             except ValueError:
                 self._send_json(400, {"error": "invalid json"})
                 return
-            with open(request_log, "a", encoding="utf-8") as log:
+            with write_lock, open(request_log, "a", encoding="utf-8") as log:
                 log.write(json.dumps(request) + "\n")
             model = request.get("model", "")
-            if self.path == "/api/chat":
-                self._send_json(
-                    200,
-                    {
-                        "model": model,
-                        "message": {"role": "assistant", "content": reply_text},
-                        "done": True,
-                        "prompt_eval_count": 10,
-                        "eval_count": 3,
-                    },
-                )
-                return
             self._send_json(
                 200,
                 {
