@@ -50,6 +50,44 @@ jobs:
           command -v shellcheck
           shellcheck scripts/ci/smoke_release_image_no_shell.sh
 
+  # Diagnostic, no image build: can a container on this runner reach a server
+  # that listens on the host through host.docker.internal?
+  net-diag:
+    name: diagnostic - container to host connectivity
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Runner network facts
+        continue-on-error: true
+        run: |
+          set +e
+          echo "--- proxy variables"; env | grep -i proxy || echo "(none)"
+          echo "--- docker0"; ip -4 addr show docker0
+          echo "--- routes"; ip route
+          echo "--- iptables (filter, first 60 rules)"; sudo iptables -S 2>&1 | head -60
+          echo "--- ufw"; sudo ufw status 2>&1 | head -5
+      - name: Reach the host mock from a container
+        run: |
+          set +e
+          work=$(mktemp -d)
+          python3 scripts/ci/mock_chat_server.py 43871 "$work/req.jsonl" pong-diag &
+          mock=$!
+          for _ in $(seq 1 30); do
+            curl -fsS -m 2 http://127.0.0.1:43871/api/tags >/dev/null 2>&1 && break
+            sleep 1
+          done
+          echo "--- from the host, 127.0.0.1"
+          curl -sS -m 5 -o /dev/null -w '%{http_code}\n' http://127.0.0.1:43871/api/tags
+          echo "--- from a container, via host.docker.internal:host-gateway"
+          docker run --rm --add-host host.docker.internal:host-gateway alpine:3 sh -c \
+            'getent hosts host.docker.internal; wget -q -T 5 -O- http://host.docker.internal:43871/api/tags; echo "wget rc=$?"'
+          echo "--- from a container, via the docker0 address 172.17.0.1"
+          docker run --rm alpine:3 sh -c 'wget -q -T 5 -O- http://172.17.0.1:43871/api/tags; echo "wget rc=$?"'
+          echo "--- requests the mock recorded"
+          cat "$work/req.jsonl.paths" 2>&1
+          kill "$mock"
+
   smoke-with-fix:
     name: smoke passes on the image built from this branch
     runs-on: ubuntu-latest
@@ -66,12 +104,76 @@ jobs:
           load: true
           platforms: linux/amd64
           tags: zeroclaw-verify:with-fix
+          cache-from: type=gha,scope=verify-9859-with-fix
+          cache-to: type=gha,scope=verify-9859-with-fix,mode=max,ignore-error=true
+      - name: Diagnostic - manual repro with debug logs
+        continue-on-error: true
+        run: |
+          set +e
+          work=$(mktemp -d)
+          python3 scripts/ci/mock_chat_server.py 43871 "$work/req.jsonl" pong-diag &
+          mock=$!
+          for _ in $(seq 1 30); do
+            curl -fsS -m 2 http://127.0.0.1:43871/api/tags >/dev/null 2>&1 && break
+            sleep 1
+          done
+          cat > "$work/config.toml" <<'CONFIG'
+          schema_version = 3
+
+          [providers.models.ollama.default]
+          model = "smoke"
+          uri = "http://host.docker.internal:43871"
+          temperature = 0.0
+
+          [agents.default]
+          enabled = true
+          model_provider = "ollama.default"
+          risk_profile = "default"
+          runtime_profile = "default"
+
+          [agents.default.workspace]
+          path = "/zeroclaw-data/workspace"
+
+          [risk_profiles.default]
+
+          [runtime_profiles.default]
+
+          [gateway]
+          port = 42617
+          host = "0.0.0.0"
+          allow_public_bind = true
+          require_pairing = false
+          CONFIG
+          chmod 0644 "$work/config.toml"
+          docker run --detach --name zc-dbg \
+            --add-host host.docker.internal:host-gateway \
+            --publish 127.0.0.1:42619:42617 \
+            --volume "$work/config.toml:/zeroclaw-data/.zeroclaw/config.toml:ro" \
+            --env RUST_LOG=debug \
+            zeroclaw-verify:with-fix
+          for _ in $(seq 1 60); do
+            curl -fsS -m 2 http://127.0.0.1:42619/health >/dev/null 2>&1 && break
+            sleep 1
+          done
+          echo "--- webhook"
+          curl -sS -m 60 -o "$work/resp.json" -w 'HTTP %{http_code}\n' -X POST \
+            http://127.0.0.1:42619/webhook -H 'Content-Type: application/json' -d '{"message":"ping"}'
+          cat "$work/resp.json"; echo
+          echo "--- requests the mock recorded"
+          cat "$work/req.jsonl.paths" 2>&1
+          echo "--- container logs (last 120 lines)"
+          docker logs zc-dbg 2>&1 | tail -120
+          docker rm --force zc-dbg >/dev/null 2>&1
+          kill "$mock"
       - name: Smoke
         env:
           ZEROCLAW_NO_SHELL_SMOKE_IMAGE: zeroclaw-verify:with-fix
         run: bash scripts/ci/smoke_release_image_no_shell.sh
 
+  # Disabled for this diagnostic pass: the negative control only means
+  # something once the smoke passes on the image with the fix.
   smoke-without-fix:
+    if: ${{ false }}
     name: smoke fails on an image built before the fix (negative control)
     runs-on: ubuntu-latest
     timeout-minutes: 90
