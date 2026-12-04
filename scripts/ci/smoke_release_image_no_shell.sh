@@ -79,9 +79,6 @@ model_provider = "ollama.default"
 risk_profile = "default"
 runtime_profile = "default"
 
-[agents.default.workspace]
-path = "/zeroclaw-data/workspace"
-
 [risk_profiles.default]
 
 [runtime_profiles.default]

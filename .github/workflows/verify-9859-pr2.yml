@@ -162,6 +162,8 @@ jobs:
           cat "$work/req.jsonl.paths" 2>&1
           echo "--- container logs (last 120 lines)"
           docker logs zc-dbg 2>&1 | tail -120
+          echo "--- owners of /zeroclaw-data entries as shipped (tar listing)"
+          docker cp zc-dbg:/zeroclaw-data - | tar -tvf - | head -12
           echo "--- files the container wrote under /zeroclaw-data"
           docker cp zc-dbg:/zeroclaw-data/. "$work/data" 2>&1 | tail -3
           find "$work/data" -maxdepth 4 -printf '%M %u:%g %p\n' 2>&1 | head -40
@@ -172,10 +174,7 @@ jobs:
           ZEROCLAW_NO_SHELL_SMOKE_IMAGE: zeroclaw-verify:with-fix
         run: bash scripts/ci/smoke_release_image_no_shell.sh
 
-  # Disabled for this diagnostic pass: the negative control only means
-  # something once the smoke passes on the image with the fix.
   smoke-without-fix:
-    if: ${{ false }}
     name: smoke fails on an image built before the fix (negative control)
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -206,6 +205,8 @@ jobs:
           load: true
           platforms: linux/amd64
           tags: zeroclaw-verify:without-fix
+          cache-from: type=gha,scope=verify-9859-without-fix
+          cache-to: type=gha,scope=verify-9859-without-fix,mode=max,ignore-error=true
       - name: Smoke must fail for the expected reason
         env:
           ZEROCLAW_NO_SHELL_SMOKE_IMAGE: zeroclaw-verify:without-fix
