@@ -2,11 +2,10 @@
 """Minimal chat-completions server for container smoke tests.
 
 Answers `POST /v1/chat/completions` (OpenAI wire format, which the `ollama`
-provider family speaks) with a fixed assistant message, and appends every chat request body to a JSON-lines file so
-the caller can assert on what the agent sent (for example, which tools it
-offered). Answers `GET /api/tags` and `GET /v1/models` so callers can probe
-readiness. Every request line (`METHOD PATH`) is also appended to
-`<request-log>.paths`. Standard library only.
+provider family speaks) with a fixed assistant message, and appends every
+chat request body to a JSON-lines file so the caller can assert on what the
+agent sent (for example, which tools it offered). Answers `GET /api/tags` so
+callers can probe readiness. Standard library only.
 
 Usage: mock_chat_server.py <port> <request-log> <reply-text>
 """
@@ -29,21 +28,13 @@ def make_handler(request_log, reply_text):
             self.end_headers()
             self.wfile.write(body)
 
-        def _note(self):
-            with write_lock, open(request_log + ".paths", "a", encoding="utf-8") as paths:
-                paths.write(f"{self.command} {self.path}\n")
-
         def do_GET(self):
-            self._note()
             if self.path == "/api/tags":
                 self._send_json(200, {"models": []})
-            elif self.path == "/v1/models":
-                self._send_json(200, {"object": "list", "data": []})
             else:
                 self._send_json(404, {"error": "not found"})
 
         def do_POST(self):
-            self._note()
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length)
             if self.path != "/v1/chat/completions":

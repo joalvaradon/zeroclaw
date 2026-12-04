@@ -66,7 +66,7 @@ curl --fail --silent --max-time 2 "http://127.0.0.1:${mock_port}/api/tags" >/dev
 # 3. Run the image with the default shell configuration (runtime.shell unset).
 config_file="$work_dir/config.toml"
 cat > "$config_file" <<CONFIG
-schema_version = 3
+schema_version = 4
 
 [providers.models.ollama.default]
 model = "smoke"
