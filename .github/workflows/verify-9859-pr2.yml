@@ -149,8 +149,7 @@ jobs:
             --add-host host.docker.internal:host-gateway \
             --publish 127.0.0.1:42619:42617 \
             --volume "$work/config.toml:/zeroclaw-data/.zeroclaw/config.toml:ro" \
-            --env RUST_LOG=debug \
-            zeroclaw-verify:with-fix
+            zeroclaw-verify:with-fix daemon --verbose
           for _ in $(seq 1 60); do
             curl -fsS -m 2 http://127.0.0.1:42619/health >/dev/null 2>&1 && break
             sleep 1
@@ -163,6 +162,9 @@ jobs:
           cat "$work/req.jsonl.paths" 2>&1
           echo "--- container logs (last 120 lines)"
           docker logs zc-dbg 2>&1 | tail -120
+          echo "--- files the container wrote under /zeroclaw-data"
+          docker cp zc-dbg:/zeroclaw-data/. "$work/data" 2>&1 | tail -3
+          find "$work/data" -maxdepth 4 -printf '%M %u:%g %p\n' 2>&1 | head -40
           docker rm --force zc-dbg >/dev/null 2>&1
           kill "$mock"
       - name: Smoke
