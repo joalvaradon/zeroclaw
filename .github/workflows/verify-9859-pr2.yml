@@ -174,6 +174,71 @@ jobs:
           ZEROCLAW_NO_SHELL_SMOKE_IMAGE: zeroclaw-verify:with-fix
         run: bash scripts/ci/smoke_release_image_no_shell.sh
 
+  # The negative control below only exercises the tool-list assertion. These
+  # two controls show that the webhook assertions of the smoke can fail, on the
+  # image built from this branch.
+  webhook-negative-controls:
+    name: webhook assertions fail when the turn is broken (negative controls)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - name: Build the root Dockerfile (last stage = distroless release)
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          load: true
+          platforms: linux/amd64
+          tags: zeroclaw-verify:with-fix
+          cache-from: type=gha,scope=verify-9859-with-fix
+          cache-to: type=gha,scope=verify-9859-with-fix,mode=max,ignore-error=true
+      - name: Control 1 - the provider is unreachable, the webhook must fail
+        env:
+          ZEROCLAW_NO_SHELL_SMOKE_IMAGE: zeroclaw-verify:with-fix
+          ZEROCLAW_NO_SHELL_SMOKE_MOCK_HOST: provider-unreachable.invalid
+        run: |
+          set +e
+          bash scripts/ci/smoke_release_image_no_shell.sh 2>&1 | tee control1.out
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::the smoke passed although the provider was unreachable"
+            exit 1
+          fi
+          if ! grep -qE 'POST /webhook must succeed without a shell|POST /webhook did not complete|the webhook response did not carry' control1.out; then
+            echo "::error::the smoke failed, but not on a webhook assertion"
+            exit 1
+          fi
+          if grep -q 'the agent offered shell-dependent tools' control1.out; then
+            echo "::error::the failure came from the tool-list assertion"
+            exit 1
+          fi
+          echo "control 1 ok: smoke failed with exit code $rc on a webhook assertion"
+      - name: Control 2 - the reply assertion expects another text, it must fail
+        env:
+          ZEROCLAW_NO_SHELL_SMOKE_IMAGE: zeroclaw-verify:with-fix
+        run: |
+          # Runner-local copy of the smoke: only the string the response is
+          # searched for changes, so the assertion must fire on a good turn.
+          sed -i 's/grep -q "\$reply_text" "\$response_file"/grep -q "not-the-provider-reply" "$response_file"/' scripts/ci/smoke_release_image_no_shell.sh
+          grep -q 'grep -q "not-the-provider-reply" "\$response_file"' scripts/ci/smoke_release_image_no_shell.sh
+          set +e
+          bash scripts/ci/smoke_release_image_no_shell.sh 2>&1 | tee control2.out
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::the smoke passed although the reply assertion could not match"
+            exit 1
+          fi
+          if ! grep -q "the webhook response did not carry the provider's reply" control2.out; then
+            echo "::error::the smoke failed, but not on the reply assertion"
+            exit 1
+          fi
+          echo "control 2 ok: smoke failed with exit code $rc on the reply assertion"
+
   smoke-without-fix:
     name: smoke fails on an image built before the fix (negative control)
     runs-on: ubuntu-latest
