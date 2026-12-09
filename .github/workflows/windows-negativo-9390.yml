@@ -1,0 +1,55 @@
+name: Windows negative 9390
+
+# Temporary verification for the estop phase-1 branch, run on the contributor's
+# fork. Not part of the pull request. A pipe served by ANOTHER local user must
+# never be sent the operator credential: the CLI is run as the runner user
+# against a stand-in endpoint that answers AUTH_REQUIRED, and what the endpoint
+# received is read back from its log. A control with the endpoint running as
+# the same user shows the credential is sent when it should be.
+
+on:
+  push:
+    branches: ["ci/9390-windows-5"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  windows-negative:
+    name: another user's pipe never gets the credential
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: ./.github/actions/rust-cache
+        with:
+          use-blacksmith: 'false'
+          cache-on-failure: true
+          shared-key: verify-9390-windows
+      - name: Create an empty web/dist
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force web\dist | Out-Null
+          New-Item -ItemType File -Force web\dist\.gitkeep | Out-Null
+      - name: build the binary
+        run: cargo build --locked --bin zeroclaw
+      - name: prepare a shared directory and a second local user
+        shell: pwsh
+        run: ./.ci/windows_prepare_9390.ps1
+      - name: the CLI against a pipe served by another user, and the same-user control
+        shell: pwsh
+        run: ./.ci/windows_negative_9390.ps1
