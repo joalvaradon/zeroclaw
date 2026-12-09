@@ -180,3 +180,28 @@ jobs:
           --test-threads=1 rpc::local security::estop security::otp cron:: forge_comment
       - name: zeroclaw binary estop unit tests
         run: cargo test --locked --bin zeroclaw -- estop
+
+  component-tests:
+    name: component tests on Windows (estop filter, then the whole suite)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: ./.github/actions/rust-cache
+        with:
+          use-blacksmith: 'false'
+          cache-on-failure: true
+          shared-key: verify-9390-windows-component
+      - name: Create an empty web/dist
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force web\dist | Out-Null
+          New-Item -ItemType File -Force web\dist\.gitkeep | Out-Null
+      - name: component, estop filter (must pass)
+        run: cargo test --locked --test component -- --test-threads=1 estop
+      - name: component, whole suite (informative, does not fail the job)
+        continue-on-error: true
+        run: cargo test --locked --test component -- --test-threads=1
