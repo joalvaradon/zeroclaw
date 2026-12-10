@@ -1,0 +1,211 @@
+name: Windows 9390
+
+# Temporary verification of the estop phase-1 branch on Windows, run on the
+# contributor's fork. Not part of the pull request: the delivery branch does not
+# carry this file or the .ci scripts it uses.
+
+on:
+  push:
+    branches: ["ci/9390-windows-8"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  windows-pipe:
+    name: Windows named pipe, roster configured (evidence)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: ./.github/actions/rust-cache
+        with:
+          use-blacksmith: 'false'
+          cache-on-failure: true
+          shared-key: verify-9390-windows
+      - name: Create an empty web/dist
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force web\dist | Out-Null
+          New-Item -ItemType File -Force web\dist\.gitkeep | Out-Null
+      - name: build the binary
+        run: cargo build --locked --bin zeroclaw
+      - name: zeroclaw estop over a named pipe, with a roster (output is the evidence)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $bin = Join-Path $PWD 'target\debug\zeroclaw.exe'
+          $d = Join-Path $env:RUNNER_TEMP 'zc9390'
+          New-Item -ItemType Directory -Force $d | Out-Null
+          $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $listener.Start()
+          $port = $listener.LocalEndpoint.Port
+          $listener.Stop()
+          $token = 'zc_ci_estop_token'
+          $config = @"
+          schema_version = 4
+          locale = "en"
+
+          [gateway]
+          port = $port
+          require_pairing = true
+          paired_tokens = ["$token"]
+
+          [permission_profiles.operator]
+          admin = true
+
+          [users.alice]
+          uid = 4242
+          permission_profiles = ["operator"]
+
+          [security.otp]
+          enabled = false
+
+          [security.estop]
+          enabled = true
+          require_otp_to_resume = false
+          state_file = '$d\estop-state.json'
+          "@
+          Set-Content -Path (Join-Path $d 'config.toml') -Value $config -Encoding utf8NoBOM
+          $env:RUST_LOG = 'off'
+          $env:LC_ALL = 'C'
+          $failures = New-Object System.Collections.Generic.List[string]
+          function Run($label, [string[]]$cliArgs, [int]$expectExit, [string[]]$expectText) {
+            Write-Host "--- $label"
+            Write-Host ("`$ zeroclaw " + ($cliArgs -join ' '))
+            $out = (& $bin --config-dir $d @cliArgs 2>&1 | Out-String)
+            $code = $LASTEXITCODE
+            Write-Host $out
+            Write-Host "[exit $code]"
+            if ($code -ne $expectExit) { $failures.Add("${label}: exit $code, expected $expectExit") }
+            foreach ($needle in $expectText) {
+              if (-not $out.Contains($needle)) { $failures.Add("${label}: output lacks '$needle'") }
+            }
+          }
+          $daemon = Start-Process -FilePath $bin -PassThru -NoNewWindow `
+            -RedirectStandardOutput (Join-Path $d 'daemon.out') -RedirectStandardError (Join-Path $d 'daemon.err') `
+            -ArgumentList @('--config-dir', $d, 'daemon', '--host', '127.0.0.1', '--port', "$port", '--allow-degraded-security')
+          $up = $false
+          for ($i = 0; $i -lt 180 -and -not $up; $i++) {
+            $probe = (& $bin --config-dir $d estop status 2>&1 | Out-String)
+            if ($probe.Contains('local user roster')) { $up = $true } else { Start-Sleep -Seconds 1 }
+          }
+          if (-not $up) {
+            Write-Host 'the daemon never answered with the roster refusal'
+            Get-Content (Join-Path $d 'daemon.out'), (Join-Path $d 'daemon.err') -ErrorAction SilentlyContinue
+            Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
+            exit 1
+          }
+          Remove-Item Env:\ZEROCLAW_AUTH_TOKEN -ErrorAction SilentlyContinue
+          Run 'no credential: refused clearly' @('estop', 'status') 1 @('local user roster', 'ZEROCLAW_AUTH_TOKEN')
+          $env:ZEROCLAW_AUTH_TOKEN = 'zc_wrong'
+          Run 'wrong token: refused clearly' @('estop', 'status') 1 @('local user roster')
+          $env:ZEROCLAW_AUTH_TOKEN = $token
+          Run 'right token: status' @('estop', 'status') 0 @('kill_all:        false')
+          Run 'right token: engage' @('estop') 0 @('kill_all:        true')
+          Run 'right token: status after engage' @('estop', 'status') 0 @('kill_all:        true')
+          Run 'right token: resume' @('estop', 'resume') 0 @('kill_all:        false')
+          Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
+          if ($failures.Count -gt 0) {
+            Write-Host '=== expectations not met ==='
+            $failures | ForEach-Object { Write-Host $_ }
+            Get-Content (Join-Path $d 'daemon.out'), (Join-Path $d 'daemon.err') -ErrorAction SilentlyContinue
+            exit 1
+          }
+
+  windows-negative:
+    name: another user's pipe never gets the credential
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: ./.github/actions/rust-cache
+        with:
+          use-blacksmith: 'false'
+          cache-on-failure: true
+          shared-key: verify-9390-windows
+      - name: Create an empty web/dist
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force web\dist | Out-Null
+          New-Item -ItemType File -Force web\dist\.gitkeep | Out-Null
+      - name: build the binary
+        run: cargo build --locked --bin zeroclaw
+      - name: prepare a shared directory and a second local user
+        shell: pwsh
+        run: ./.ci/windows_prepare_9390.ps1
+      - name: the CLI against a pipe served by another user, and the same-user control
+        shell: pwsh
+        run: ./.ci/windows_negative_9390.ps1
+
+  runtime-tests:
+    name: runtime lib tests on Windows (pipe, estop, otp, cron)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: ./.github/actions/rust-cache
+        with:
+          use-blacksmith: 'false'
+          cache-on-failure: true
+          shared-key: verify-9390-windows-tests
+      - name: Create an empty web/dist
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force web\dist | Out-Null
+          New-Item -ItemType File -Force web\dist\.gitkeep | Out-Null
+      - name: zeroclaw-runtime --lib (filters)
+        run: >
+          cargo test --locked -p zeroclaw-runtime --lib --
+          --test-threads=1 rpc::local cron:: forge_comment a_heartbeat_tick
+      - name: zeroclaw-security --lib (estop, otp)
+        run: >
+          cargo test --locked -p zeroclaw-security --lib --
+          --test-threads=1 estop otp
+      - name: zeroclaw binary estop unit tests
+        run: cargo test --locked --bin zeroclaw -- estop
+
+  component-tests:
+    name: component tests on Windows (estop filter, then the whole suite)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: ./.github/actions/rust-cache
+        with:
+          use-blacksmith: 'false'
+          cache-on-failure: true
+          shared-key: verify-9390-windows-component
+      - name: Create an empty web/dist
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force web\dist | Out-Null
+          New-Item -ItemType File -Force web\dist\.gitkeep | Out-Null
+      - name: component, estop filter (must pass)
+        run: cargo test --locked --test component -- --test-threads=1 estop
+      - name: component, whole suite (informative, does not fail the job)
+        continue-on-error: true
+        run: cargo test --locked --test component -- --test-threads=1
