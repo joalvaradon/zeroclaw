@@ -1,0 +1,206 @@
+# Validación de #10391 en GitHub Actions (fork), sin gastar la memoria local.
+#
+# Se dispara con un push a una rama `validate/**` DEL FORK. Prueba el árbol de esa
+# rama tal cual (el SHA del push), así que la rama debe ser: la cabeza a validar +
+# un único commit que añade este archivo. Nunca se añade a la rama del PR.
+#
+# Los action pins (checkout, rust-toolchain, rust-cache) son los mismos SHAs que usa
+# .github/workflows/ci.yml del repo en el SHA 23d4bbf035 (re-comprobado el 2026-12-11); toolchain 1.98.0 igual que ci.yml.
+# Runner: ubuntu-latest (ci.yml usa runners blacksmith, que el fork no tiene).
+name: Validate 10391
+
+on:
+  push:
+    branches: ["validate/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  compile-tests:
+    # Detecta E0061/E0599 en lib, tests de lib y tests de integración tras la fusión.
+    name: compile every test target (E0061 check)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-10391
+      - name: Ensure web/dist placeholder exists
+        run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: Show the tested SHA
+        run: git rev-parse HEAD && git log --oneline -3
+      - name: Compile all test targets of zeroclaw-runtime
+        run: |
+          set -o pipefail
+          cargo test --locked -p zeroclaw-runtime --no-run 2>&1 | tee "$RUNNER_TEMP/compile.log"
+      - name: Report compile errors
+        if: failure()
+        run: grep -E "^error|E0[0-9]{3}|-->" "$RUNNER_TEMP/compile.log" | head -80 || true
+
+  tests:
+    name: runtime tests of the touched area
+    needs: compile-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-10391
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: "tools::delegate (lib)"
+        run: "cargo test --locked -p zeroclaw-runtime --lib tools::delegate:: -- --test-threads=1"
+      - name: "cron (lib): the write path, the scheduler and the cron tools"
+        run: "cargo test --locked -p zeroclaw-runtime --lib cron -- --test-threads=1"
+      - name: "tools::spawn_subagent (lib)"
+        run: "cargo test --locked -p zeroclaw-runtime --lib tools::spawn_subagent:: -- --test-threads=1"
+      - name: "tools::tests (lib)"
+        run: "cargo test --locked -p zeroclaw-runtime --lib tools::tests:: -- --test-threads=1"
+      - name: bounded_delegate_* (integration)
+        run: cargo test --locked -p zeroclaw-runtime --test 'bounded_delegate_*'
+
+  clippy:
+    name: clippy zeroclaw-runtime + zeroclaw-tools (all targets, -D warnings)
+    needs: compile-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-10391-clippy
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - run: cargo clippy --locked -p zeroclaw-runtime -p zeroclaw-tools --all-targets -- -D warnings
+
+  opt-in-tools:
+    # The cfg(all(feature = ...)) tests of tools/mod.rs only compile with every opt-in
+    # tool feature on; the default-feature jobs above never build them.
+    name: runtime tests with every opt-in tool feature
+    needs: compile-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-10391-optin
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: "tools:: with all opt-in tool features"
+        run: >-
+          cargo test --locked -p zeroclaw-runtime --lib
+          --features tools-external,tool-linkedin,tool-claude-code,tool-claude-code-runner,tool-codex-cli,tool-opencode-cli,tool-notion,tool-jira,tool-composio,tool-google-workspace,tool-microsoft365,tool-project-intel
+          -- tools:: --test-threads=1
+
+  config-tests:
+    # The command-policy bound and master's file_read patterns meet in policy.rs;
+    # the jobs above only exercise zeroclaw-runtime.
+    name: zeroclaw-config tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-10391-config
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: "zeroclaw-config lib tests"
+        run: "cargo test --locked -p zeroclaw-config --lib"
+
+  tools-tests:
+    # The master merge of 2026-12-11 resolved a conflict in zeroclaw-tools/src/mcp_client.rs
+    # (test helpers + McpServerPathContext); the jobs above never build zeroclaw-tools tests.
+    name: zeroclaw-tools tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-10391-tools
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: "zeroclaw-tools lib tests"
+        run: "cargo test --locked -p zeroclaw-tools --lib"
+
+  workspace-check:
+    # Mirror of ci.yml `check` leg "default features, all targets": every crate the PR
+    # touches (api, channels, config, gateway, runtime, tools) compiles, tests included.
+    name: workspace check (default features, all targets, -D warnings)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-10391-check
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: Check
+        run: |
+          set -o pipefail
+          cargo check --locked --workspace --exclude zeroclaw-desktop --all-targets 2>&1 | tee "$RUNNER_TEMP/check.log"
+      - name: Report compile errors
+        if: failure()
+        run: grep -E "^(error|warning)|E0[0-9]{3}|-->" "$RUNNER_TEMP/check.log" | head -120 || true
+
+  hygiene:
+    # Lint's comment hygiene gate (no issue refs / review notes in comments).
+    name: comment hygiene gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep
+      - name: Comment hygiene gate
+        run: |
+          bash scripts/ci/comment_hygiene_gate.test.sh
+          bash scripts/ci/comment_hygiene_gate.sh
