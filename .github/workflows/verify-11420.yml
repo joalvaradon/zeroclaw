@@ -1,0 +1,100 @@
+name: Verify 11420 refresh
+
+# Temporary verification of the master refresh of the session created_at fix,
+# run on the contributor's fork with the same toolchain and commands as the
+# repository's Quality Gate. Not part of the pull request: the delivery branch
+# does not carry this file.
+
+on:
+  push:
+    branches: ["ci/11420-verificacion"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  gates:
+    name: fmt and comment hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+          components: rustfmt
+      - name: Install ripgrep
+        run: bash scripts/ci/apt_install.sh ripgrep
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: Comment hygiene gate
+        run: |
+          bash scripts/ci/comment_hygiene_gate.test.sh
+          bash scripts/ci/comment_hygiene_gate.sh
+
+  clippy:
+    name: clippy workspace (as Lint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+          components: clippy
+      - name: Install system dependencies
+        run: bash scripts/ci/apt_install.sh libudev-dev ripgrep
+      - name: Ensure web/dist placeholder exists
+        run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: Clippy
+        shell: bash
+        run: |
+          bash scripts/ci/run_clippy.sh \
+            --scope workspace \
+            --summary-title "Lint diagnostics" \
+            --log-name cargo-clippy.log
+
+  test:
+    name: tests of the touched crates
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - name: Ensure web/dist placeholder exists
+        run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: Install test system dependencies
+        run: bash scripts/ci/apt_install.sh expect python3 libudev-dev
+      - name: Install cargo-nextest
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
+      - name: List the created_at regression tests
+        run: |
+          cargo nextest list --locked -p zeroclaw-infra -p zeroclaw-gateway -p zeroclaw-runtime \
+            -E 'test(created_at) | test(/^session_sqlite::tests::(t[0-9]|c3_)/)' | tee created-at-tests.txt
+          test -s created-at-tests.txt
+      - name: Run tests of zeroclaw-infra, zeroclaw-gateway and zeroclaw-runtime
+        run: cargo nextest run --locked --no-fail-fast -p zeroclaw-infra -p zeroclaw-gateway -p zeroclaw-runtime
+      - name: Build the session benchmark
+        run: cargo bench --locked -p zeroclaw-infra --bench session_sqlite --no-run
+      - name: Disk usage
+        if: ${{ always() }}
+        run: df -h / && du -sh target || true
