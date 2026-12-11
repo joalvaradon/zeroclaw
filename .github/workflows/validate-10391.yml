@@ -243,6 +243,8 @@ jobs:
         with:
           shared-key: validate-10391-plugins
       - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: Install plugin fixture target
+        run: rustup target add wasm32-wasip2
       - name: "agent::plugin_live_config"
         run: cargo test --locked -p zeroclaw-runtime --features plugins-wasm-cranelift --lib agent::plugin_live_config
       - name: "tools::plugin_wake"
