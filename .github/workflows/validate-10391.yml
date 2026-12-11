@@ -5,7 +5,7 @@
 # un único commit que añade este archivo. Nunca se añade a la rama del PR.
 #
 # Los action pins (checkout, rust-toolchain, rust-cache) son los mismos SHAs que usa
-# .github/workflows/ci.yml del repo en el SHA 23d4bbf035 (re-comprobado el 2026-12-11); toolchain 1.98.0 igual que ci.yml.
+# .github/workflows/ci.yml del repo en el SHA 728828c41c (re-comprobado el 2026-12-11); toolchain 1.98.0 igual que ci.yml.
 # Runner: ubuntu-latest (ci.yml usa runners blacksmith, que el fork no tiene).
 name: Validate 10391
 
@@ -204,3 +204,92 @@ jobs:
         run: |
           bash scripts/ci/comment_hygiene_gate.test.sh
           bash scripts/ci/comment_hygiene_gate.sh
+
+  # Jobs that mirror the ci.yml jobs which failed on 48f70e5128 (run 48865815648) and that the
+  # default-feature jobs above cannot see: code behind plugins-wasm-cranelift and the `ci-all`,
+  # all-features and CLI-only selections.
+  ci-clippy:
+    name: ci Lint clippy (workspace, --features ci-all)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-10391-ciclippy
+      - run: bash scripts/ci/apt_install.sh libudev-dev ripgrep
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: Clippy as ci.yml runs it
+        run: bash scripts/ci/run_clippy.sh --scope workspace --summary-title "Lint diagnostics" --log-name cargo-clippy.log
+
+  plugin-tests:
+    name: runtime tests with plugins-wasm-cranelift
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-10391-plugins
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: "agent::plugin_live_config"
+        run: cargo test --locked -p zeroclaw-runtime --features plugins-wasm-cranelift --lib agent::plugin_live_config
+      - name: "tools::plugin_wake"
+        run: cargo test --locked -p zeroclaw-runtime --features plugins-wasm-cranelift --lib tools::plugin_wake
+
+  all-features-check:
+    name: check workspace with the canonical all-feature selection
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-10391-allfeatures
+      - run: bash scripts/ci/apt_install.sh libudev-dev
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: Check (all features, all targets)
+        run: |
+          set -euo pipefail
+          value="$(cargo generate features --selection all)"
+          test -n "$value"
+          cargo check --locked --workspace --exclude zeroclaw-desktop --all-targets --no-default-features --features "$value"
+
+  cli-only-clippy:
+    name: clippy of the CLI-only build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.98.0
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-10391-cliclippy
+      - run: bash scripts/ci/apt_install.sh libudev-dev
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: Clippy (CLI-only build)
+        run: |
+          set -euo pipefail
+          list="$(cargo run --quiet --locked -p xtask --bin generate -- features --selection cli-only --target x86_64-unknown-linux-gnu)"
+          cargo clippy --locked -p zeroclaw --all-targets --no-default-features --features "$list" -- -D warnings
