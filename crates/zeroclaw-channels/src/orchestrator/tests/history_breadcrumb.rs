@@ -227,3 +227,72 @@ fn cache_cap_eviction_keeps_the_breadcrumb_in_front() {
     assert_eq!(without_flag[4].content, "a5");
     assert_ne!(without_flag[0].content, crumb.content);
 }
+
+/// Temporary reproduction: a message appended between hydration's read and
+/// its cap write.
+struct AppendsAfterRead(std::sync::Arc<dyn SessionBackend>);
+
+impl SessionBackend for AppendsAfterRead {
+    fn load(&self, key: &str) -> Vec<ChatMessage> {
+        self.0.load(key)
+    }
+    fn try_load(&self, key: &str) -> std::io::Result<Vec<ChatMessage>> {
+        self.0.try_load(key)
+    }
+    fn append(&self, key: &str, message: &ChatMessage) -> std::io::Result<()> {
+        self.0.append(key, message)
+    }
+    fn remove_last(&self, key: &str) -> std::io::Result<bool> {
+        self.0.remove_last(key)
+    }
+    fn list_sessions(&self) -> Vec<String> {
+        self.0.list_sessions()
+    }
+    fn get_session_trim_breadcrumb(&self, key: &str) -> std::io::Result<Option<bool>> {
+        self.0.append(key, &ChatMessage::user("appended meanwhile"))?;
+        self.0.get_session_trim_breadcrumb(key)
+    }
+    fn replace_conversation_state(
+        &self,
+        key: &str,
+        messages: &[ChatMessage],
+        breadcrumb_present: bool,
+    ) -> std::io::Result<()> {
+        self.0
+            .replace_conversation_state(key, messages, breadcrumb_present)
+    }
+}
+
+fn probe_append_survives_the_cap(backend: std::sync::Arc<dyn SessionBackend>) {
+    let key = "probe";
+    for i in 0..MAX_CHANNEL_HISTORY + 2 {
+        let message = if i % 2 == 0 {
+            ChatMessage::user(format!("turn {i}"))
+        } else {
+            ChatMessage::assistant(format!("reply {i}"))
+        };
+        backend.append(key, &message).unwrap();
+    }
+    hydrate_session_transcript(&AppendsAfterRead(backend.clone()), key).unwrap();
+    assert!(
+        backend
+            .load(key)
+            .iter()
+            .any(|m| m.content == "appended meanwhile"),
+        "the appended message was overwritten by the cap"
+    );
+}
+
+#[test]
+fn probe_12279_jsonl() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let store = zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap();
+    probe_append_survives_the_cap(std::sync::Arc::new(store));
+}
+
+#[test]
+fn probe_12279_sqlite() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let store = zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap();
+    probe_append_survives_the_cap(std::sync::Arc::new(store));
+}
