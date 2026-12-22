@@ -2088,6 +2088,60 @@ impl SessionBackend for SqliteSessionBackend {
         Ok(())
     }
 
+    /// One `IMMEDIATE` transaction around the read, the decision and the
+    /// write, so a writer on another connection waits for the commit instead
+    /// of landing between them.
+    fn reconcile_conversation_state(
+        &self,
+        session_key: &str,
+        decide: &mut crate::session_backend::ConversationDecision<'_>,
+    ) -> std::io::Result<()> {
+        use crate::session_backend::ConversationReconciliation;
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let messages: Vec<ChatMessage> = Self::load_rows_on(&tx, session_key)
+            .map_err(std::io::Error::other)?
+            .into_iter()
+            .map(|row| ChatMessage {
+                role: row.role,
+                content: row.content,
+            })
+            .collect();
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let breadcrumb = Self::get_session_trim_breadcrumb_on(&tx, session_key)
+            .map_err(std::io::Error::other)?;
+        match decide(messages, breadcrumb) {
+            ConversationReconciliation::Unchanged => return Ok(()),
+            ConversationReconciliation::Amend {
+                append,
+                breadcrumb_present,
+            } => {
+                if let Some(message) = append {
+                    Self::append_on(&tx, session_key, &message, &Utc::now().to_rfc3339())
+                        .map_err(std::io::Error::other)?;
+                }
+                if let Some(present) = breadcrumb_present {
+                    Self::set_session_trim_breadcrumb_on(&tx, session_key, present)
+                        .map_err(std::io::Error::other)?;
+                }
+            }
+            ConversationReconciliation::Replace {
+                messages,
+                breadcrumb_present,
+            } => {
+                Self::rewrite_messages_on(&tx, session_key, &messages, Some(breadcrumb_present))
+                    .map_err(std::io::Error::other)?;
+                Self::set_session_trim_breadcrumb_on(&tx, session_key, breadcrumb_present)
+                    .map_err(std::io::Error::other)?;
+            }
+        }
+        tx.commit().map_err(std::io::Error::other)
+    }
+
     /// Existence-guarded replacement in one transaction: when the metadata
     /// row is gone (a concurrent delete won), return `Ok(false)` without
     /// writing anything, so a completed turn can never recreate a session
@@ -8555,5 +8609,59 @@ mod tests {
         }
         handle.join().unwrap();
         assert_eq!(writer.load("mine").len(), transcript.len());
+    }
+
+    #[test]
+    fn reconcile_holds_off_a_second_writer_until_it_has_written() {
+        use crate::session_backend::{ConversationReconciliation, SessionBackend};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let other = std::sync::Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        SessionBackend::append(&store, "s", &ChatMessage::user("old")).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::assistant("kept")).unwrap();
+
+        let mut writer = None;
+        store
+            .reconcile_conversation_state("s", &mut |messages, _| {
+                let other = other.clone();
+                let handle = std::thread::spawn(move || {
+                    SessionBackend::append(other.as_ref(), "s", &ChatMessage::user("meanwhile"))
+                        .unwrap();
+                });
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                assert!(
+                    !handle.is_finished(),
+                    "the writer must wait for the reconciliation"
+                );
+                writer = Some(handle);
+                ConversationReconciliation::Replace {
+                    messages: messages[1..].to_vec(),
+                    breadcrumb_present: false,
+                }
+            })
+            .unwrap();
+        writer.expect("the decision must run").join().unwrap();
+
+        let stored: Vec<String> = SessionBackend::try_load(&store, "s")
+            .unwrap()
+            .into_iter()
+            .map(|message| message.content)
+            .collect();
+        assert_eq!(stored, ["kept", "meanwhile"]);
+    }
+
+    #[test]
+    fn reconcile_creates_nothing_for_a_missing_session() {
+        use crate::session_backend::SessionBackend;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SqliteSessionBackend::new(tmp.path()).unwrap();
+
+        store
+            .reconcile_conversation_state("absent", &mut |_, _| {
+                panic!("there is nothing to decide about")
+            })
+            .unwrap();
+
+        assert!(SessionBackend::list_sessions(&store).is_empty());
     }
 }

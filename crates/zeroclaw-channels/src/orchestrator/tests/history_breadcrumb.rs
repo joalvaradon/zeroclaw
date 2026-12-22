@@ -227,3 +227,117 @@ fn cache_cap_eviction_keeps_the_breadcrumb_in_front() {
     assert_eq!(without_flag[4].content, "a5");
     assert_ne!(without_flag[0].content, crumb.content);
 }
+
+/// Appends through a second handle while the real backend is deciding what
+/// hydration should write, the way a session tool in another component does.
+struct AppendsDuringReconcile {
+    inner: std::sync::Arc<dyn SessionBackend>,
+    writer: std::sync::Arc<dyn SessionBackend>,
+}
+
+impl SessionBackend for AppendsDuringReconcile {
+    fn load(&self, key: &str) -> Vec<ChatMessage> {
+        self.inner.load(key)
+    }
+    fn append(&self, key: &str, message: &ChatMessage) -> std::io::Result<()> {
+        self.inner.append(key, message)
+    }
+    fn remove_last(&self, key: &str) -> std::io::Result<bool> {
+        self.inner.remove_last(key)
+    }
+    fn list_sessions(&self) -> Vec<String> {
+        self.inner.list_sessions()
+    }
+    fn reconcile_conversation_state(
+        &self,
+        key: &str,
+        decide: &mut zeroclaw_infra::session_backend::ConversationDecision<'_>,
+    ) -> std::io::Result<()> {
+        let mut pending = None;
+        self.inner
+            .reconcile_conversation_state(key, &mut |messages, flag| {
+                let writer = self.writer.clone();
+                let key = key.to_string();
+                let handle = std::thread::spawn(move || {
+                    writer
+                        .append(&key, &ChatMessage::user("appended meanwhile"))
+                        .unwrap();
+                });
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                pending = Some(handle);
+                decide(messages, flag)
+            })?;
+        pending
+            .expect("hydration must reach the decision")
+            .join()
+            .unwrap();
+        Ok(())
+    }
+}
+
+fn assert_hydration_keeps_a_concurrent_append(
+    inner: std::sync::Arc<dyn SessionBackend>,
+    writer: std::sync::Arc<dyn SessionBackend>,
+    rows: usize,
+) {
+    let key = "concurrent";
+    for i in 0..rows {
+        let message = if i % 2 == 0 {
+            ChatMessage::user(format!("turn {i}"))
+        } else {
+            ChatMessage::assistant(format!("reply {i}"))
+        };
+        inner.append(key, &message).unwrap();
+    }
+    let backend = AppendsDuringReconcile {
+        inner: inner.clone(),
+        writer,
+    };
+
+    let hydrated = hydrate_session_transcript(&backend, key)
+        .expect("reconciliation must succeed")
+        .expect("session must hydrate");
+
+    let mut expected: Vec<(String, String)> = hydrated
+        .messages
+        .iter()
+        .map(|m| (m.role.clone(), m.content.clone()))
+        .collect();
+    expected.push(("user".into(), "appended meanwhile".into()));
+    let stored: Vec<(String, String)> = inner
+        .load(key)
+        .into_iter()
+        .map(|m| (m.role, m.content))
+        .collect();
+    assert_eq!(stored, expected);
+}
+
+/// One row count over the cap that ends in an assistant row, one over it that
+/// ends in an unanswered user row, and one unanswered row under the cap.
+const CONCURRENT_APPEND_ROWS: [usize; 3] = [MAX_CHANNEL_HISTORY + 2, MAX_CHANNEL_HISTORY + 1, 3];
+
+#[test]
+fn hydration_keeps_a_concurrent_append_jsonl() {
+    for rows in CONCURRENT_APPEND_ROWS {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let open = || -> std::sync::Arc<dyn SessionBackend> {
+            std::sync::Arc::new(
+                zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap(),
+            )
+        };
+        assert_hydration_keeps_a_concurrent_append(open(), open(), rows);
+    }
+}
+
+#[test]
+fn hydration_keeps_a_concurrent_append_sqlite() {
+    for rows in CONCURRENT_APPEND_ROWS {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let open = || -> std::sync::Arc<dyn SessionBackend> {
+            std::sync::Arc::new(
+                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+            )
+        };
+        assert_hydration_keeps_a_concurrent_append(open(), open(), rows);
+    }
+}
