@@ -989,41 +989,6 @@ impl SessionBackend for SessionStore {
         self.replace_locked(&guard, session_key, messages, breadcrumb_present)
     }
 
-    /// Holds the mutation guard across the read, the decision and the write.
-    /// The guard is shared by every store over this directory in this process;
-    /// it does not serialize another process.
-    fn reconcile_conversation_state(
-        &self,
-        session_key: &str,
-        decide: &mut crate::session_backend::ConversationDecision<'_>,
-    ) -> std::io::Result<()> {
-        use crate::session_backend::ConversationReconciliation;
-        let guard = self.mutation_guard()?;
-        let messages = self.try_load(session_key)?;
-        if messages.is_empty() {
-            return Ok(());
-        }
-        let breadcrumb = self.get_trim_breadcrumb(session_key)?;
-        match decide(messages, breadcrumb) {
-            ConversationReconciliation::Unchanged => Ok(()),
-            ConversationReconciliation::Amend {
-                append,
-                breadcrumb_present,
-            } => {
-                if let Some(message) = append {
-                    self.append_unlocked(session_key, &message)?;
-                }
-                match breadcrumb_present {
-                    Some(present) => self.set_trim_breadcrumb_locked(&guard, session_key, present),
-                    None => Ok(()),
-                }
-            }
-            ConversationReconciliation::Replace {
-                messages,
-                breadcrumb_present,
-            } => self.replace_locked(&guard, session_key, &messages, breadcrumb_present),
-        }
-    }
 
     fn replace_conversation_state_if_exists(
         &self,
