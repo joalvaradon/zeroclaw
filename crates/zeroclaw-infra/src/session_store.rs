@@ -417,7 +417,16 @@ impl SessionStore {
     /// trim breadcrumb. Respects the migration fence: fails if the JSONL
     /// store has been migrated to SQLite.
     pub fn set_trim_breadcrumb(&self, session_key: &str, present: bool) -> std::io::Result<()> {
-        let _guard = self.mutation_guard()?;
+        let guard = self.mutation_guard()?;
+        self.set_trim_breadcrumb_locked(&guard, session_key, present)
+    }
+
+    fn set_trim_breadcrumb_locked(
+        &self,
+        _guard: &parking_lot::MutexGuard<'_, MutationState>,
+        session_key: &str,
+        present: bool,
+    ) -> std::io::Result<()> {
         std::fs::write(
             self.trim_breadcrumb_path(session_key),
             if present { b"1" as &[u8] } else { b"0" },
@@ -978,6 +987,42 @@ impl SessionBackend for SessionStore {
         // in-process failure converges back to the last known-good state.
         let guard = self.mutation_guard()?;
         self.replace_locked(&guard, session_key, messages, breadcrumb_present)
+    }
+
+    /// Holds the mutation guard across the read, the decision and the write.
+    /// The guard is shared by every store over this directory in this process;
+    /// it does not serialize another process.
+    fn reconcile_conversation_state(
+        &self,
+        session_key: &str,
+        decide: &mut crate::session_backend::ConversationDecision<'_>,
+    ) -> std::io::Result<()> {
+        use crate::session_backend::ConversationReconciliation;
+        let guard = self.mutation_guard()?;
+        let messages = self.try_load(session_key)?;
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let breadcrumb = self.get_trim_breadcrumb(session_key)?;
+        match decide(messages, breadcrumb) {
+            ConversationReconciliation::Unchanged => Ok(()),
+            ConversationReconciliation::Amend {
+                append,
+                breadcrumb_present,
+            } => {
+                if let Some(message) = append {
+                    self.append_unlocked(session_key, &message)?;
+                }
+                match breadcrumb_present {
+                    Some(present) => self.set_trim_breadcrumb_locked(&guard, session_key, present),
+                    None => Ok(()),
+                }
+            }
+            ConversationReconciliation::Replace {
+                messages,
+                breadcrumb_present,
+            } => self.replace_locked(&guard, session_key, &messages, breadcrumb_present),
+        }
     }
 
     fn replace_conversation_state_if_exists(
@@ -2385,5 +2430,59 @@ mod tests {
         let messages = backend.load("s1");
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].content, "pre-replace turn");
+    }
+
+    #[test]
+    fn reconcile_holds_off_a_second_writer_until_it_has_written() {
+        use crate::session_backend::{ConversationReconciliation, SessionBackend};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        let other = std::sync::Arc::new(SessionStore::new(tmp.path()).unwrap());
+        SessionBackend::append(&store, "s", &ChatMessage::user("old")).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::assistant("kept")).unwrap();
+
+        let mut writer = None;
+        store
+            .reconcile_conversation_state("s", &mut |messages, _| {
+                let other = other.clone();
+                let handle = std::thread::spawn(move || {
+                    SessionBackend::append(other.as_ref(), "s", &ChatMessage::user("meanwhile"))
+                        .unwrap();
+                });
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                assert!(
+                    !handle.is_finished(),
+                    "the writer must wait for the reconciliation"
+                );
+                writer = Some(handle);
+                ConversationReconciliation::Replace {
+                    messages: messages[1..].to_vec(),
+                    breadcrumb_present: false,
+                }
+            })
+            .unwrap();
+        writer.expect("the decision must run").join().unwrap();
+
+        let stored: Vec<String> = SessionBackend::try_load(&store, "s")
+            .unwrap()
+            .into_iter()
+            .map(|message| message.content)
+            .collect();
+        assert_eq!(stored, ["kept", "meanwhile"]);
+    }
+
+    #[test]
+    fn reconcile_creates_nothing_for_a_missing_session() {
+        use crate::session_backend::SessionBackend;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+
+        store
+            .reconcile_conversation_state("absent", &mut |_, _| {
+                panic!("there is nothing to decide about")
+            })
+            .unwrap();
+
+        assert!(SessionBackend::list_sessions(&store).is_empty());
     }
 }
