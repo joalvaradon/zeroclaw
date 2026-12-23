@@ -10123,6 +10123,48 @@ mod tests {
         assert_eq!(*fixture.memory.seen.lock(), vec!["caller"]);
     }
 
+    #[tokio::test]
+    async fn bounded_refused_workspace_rebuild_refuses_the_delegation_before_dispatch() {
+        use crate::tools::{NativePathKind, NativeWorkspaceKind};
+
+        // The target's registry has no native recipe, so a stamped workspace tool
+        // of the caller's profile cannot be rebuilt for it.
+        let fixture = origin_fixture(false, false, false, false, "file_write").await;
+        let origins = fixture.delegate.parent_tools.origins.clone();
+        let caller_policy = Arc::clone(&fixture.delegate.security);
+        let stamped =
+            crate::tools::native_workspace_tool(NativePathKind::FileWrite, &caller_policy, true);
+        origins.stamp_workspace(
+            NativeWorkspaceKind::Path(NativePathKind::FileWrite),
+            &stamped,
+            &caller_policy,
+            None,
+        );
+        {
+            let mut parent = fixture.delegate.parent_tools.tools.write();
+            parent.retain(|tool| tool.name() != "file_write");
+            parent.insert(0, stamped);
+        }
+
+        let result = dispatch_origin(&fixture).await;
+
+        assert!(!result.success, "{result:?}");
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                crate::i18n::get_required_cli_string_with_args(
+                    "tool-delegate-error-target-tools-initialization",
+                    &[("agent_name", "a")]
+                )
+                .as_str()
+            )
+        );
+        assert!(
+            fixture.turns.lock().is_empty(),
+            "no child model dispatch after the refusal"
+        );
+    }
+
     async fn scoped_origin_parent(
         fixture: &OriginFixture,
         exclude_memory: bool,
@@ -20183,19 +20225,21 @@ mod tests {
         assert!(!hops.caller_workspace.join("probe.txt").exists());
     }
 
-    async fn run_background_write() -> ScriptedHops {
-        // `caller` delegates in the background to `mid`, whose model writes.
+    /// `caller` delegates in the background to `mid`, whose model makes one
+    /// call, and waits for the worker to settle.
+    async fn run_background_call(
+        tool_name: &str,
+        arguments: serde_json::Value,
+        caller: RiskProfileConfig,
+        mid: RiskProfileConfig,
+    ) -> ScriptedHops {
         let hops = scripted_hops_fixture(
             &[
-                chat_completion_tool_call(
-                    "file_write",
-                    "call_bg",
-                    json!({"path": "probe.txt", "content": "background"}),
-                ),
+                chat_completion_tool_call(tool_name, "call_bg", arguments),
                 final_text(),
             ],
-            full_profile_allowing(&[], &["ls"]),
-            full_profile_allowing(&["file_write"], &["ls"]),
+            caller,
+            mid,
             full_profile_allowing(&[], &["ls"]),
         )
         .await;
@@ -20220,6 +20264,66 @@ mod tests {
             "{settled:?}"
         );
         hops
+    }
+
+    async fn run_background_write() -> ScriptedHops {
+        run_background_call(
+            "file_write",
+            json!({"path": "probe.txt", "content": "background"}),
+            full_profile_allowing(&[], &["ls"]),
+            full_profile_allowing(&["file_write"], &["ls"]),
+        )
+        .await
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn bounded_background_shell_keeps_the_callers_command_policy() {
+        // Only the target allows `touch`; the worker leaves the caller's task,
+        // and with it must still answer to the caller's command policy.
+        let hops = run_background_call(
+            "shell",
+            json!({"command": "touch probe.txt"}),
+            full_profile_allowing(&[], &["ls"]),
+            full_profile_allowing(&["shell"], &["touch"]),
+        )
+        .await;
+
+        for workspace in [
+            &hops.mid_workspace,
+            &hops.last_workspace,
+            &hops.caller_workspace,
+        ] {
+            assert!(!workspace.join("probe.txt").exists());
+        }
+        assert!(
+            hops.captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|body| body.contains("Command not allowed by security policy")),
+            "the caller's command policy refuses in the worker: {:?}",
+            hops.captured.lock().unwrap()
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn bounded_background_shell_runs_in_target_workspace_when_the_caller_allows_it() {
+        let hops = run_background_call(
+            "shell",
+            json!({"command": "touch probe.txt"}),
+            full_profile_allowing(&[], &["touch"]),
+            full_profile_allowing(&["shell"], &["touch"]),
+        )
+        .await;
+
+        assert!(
+            hops.mid_workspace.join("probe.txt").exists(),
+            "control: the command runs in the target's workspace: {:?}",
+            hops.captured.lock().unwrap()
+        );
+        assert!(!hops.caller_workspace.join("probe.txt").exists());
     }
 
     #[tokio::test]
@@ -20266,6 +20370,36 @@ mod tests {
         assert!(!hops.mid_workspace.join("probe.txt").exists());
         assert!(!hops.caller_workspace.join("probe.txt").exists());
         assert!(hops.captured.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bounded_parallel_delegation_from_a_read_only_caller_cannot_write() {
+        // `parallel` fans out through workers admitted without the caller's own
+        // act check, so the target's looser profile must not let a read-only
+        // caller write by this route. The call may be refused or the write may
+        // be; either way nothing lands.
+        let hops = scripted_hops_fixture(
+            &[
+                chat_completion_tool_call(
+                    "file_write",
+                    "call_par",
+                    json!({"path": "probe.txt", "content": "parallel"}),
+                ),
+                final_text(),
+            ],
+            read_only_profile(),
+            full_profile_allowing(&["file_write"], &["ls"]),
+            full_profile_allowing(&[], &["ls"]),
+        )
+        .await;
+
+        let _ = hops
+            .tool
+            .execute(json!({"parallel": ["mid"], "prompt": "go"}))
+            .await;
+
+        assert!(!hops.mid_workspace.join("probe.txt").exists());
+        assert!(!hops.caller_workspace.join("probe.txt").exists());
     }
 
     #[tokio::test]
