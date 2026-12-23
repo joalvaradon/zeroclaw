@@ -2231,7 +2231,7 @@ impl SessionBackend for SqliteSessionBackend {
         &self,
         session_key: &str,
     ) -> std::io::Result<crate::session_backend::ConversationView> {
-        use crate::session_backend::{ConversationView, CursorKind, TranscriptCursor};
+        use crate::session_backend::ConversationView;
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(std::io::Error::other)?;
         let messages = Self::load_messages_on(&tx, session_key)?;
