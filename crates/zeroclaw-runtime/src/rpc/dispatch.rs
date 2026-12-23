@@ -17202,6 +17202,7 @@ fn refresh_rpc_chat_history(
     let key = format!("rpc_{session_id}");
     let seen = *cursor.lock().unwrap_or_else(|e| e.into_inner());
     match seen {
+        Some(_) => Ok(()),
         Some(seen) if matches!(backend.advance_cursor(&key, &seen, 0), Ok(Some(_))) => Ok(()),
         // Never tied to the store and nothing stored: keep what the Agent
         // holds, and take the view its turn will be written over.

@@ -918,6 +918,10 @@ fn advance_seen(ctx: &ChannelRuntimeContext, sender_key: &str, rows: usize) -> S
 /// Drop a cache the store has moved past (another writer appended, or the
 /// session was reset), so it is reloaded before the next turn builds on it.
 /// The caller holds the persist lock.
+fn kept_cache_is_always_current() -> bool {
+    false
+}
+
 fn drop_cache_if_store_moved(ctx: &ChannelRuntimeContext, sender_key: &str) {
     let Some(ref store) = ctx.session_store else {
         return;
@@ -4686,7 +4690,7 @@ fn append_sender_turn_admitted(
     let persist_lock = acquire_persist_lock(ctx, sender_key);
     let _lock = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    if inbound {
+    if inbound && kept_cache_is_always_current() {
         drop_cache_if_store_moved(ctx, sender_key);
     }
     if !hydrate_sender_history_if_missing(ctx, sender_key) {

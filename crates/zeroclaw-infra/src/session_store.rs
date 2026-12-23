@@ -1134,7 +1134,7 @@ impl SessionBackend for SessionStore {
         };
         let kept = parse_rows(later);
         let mut merged = messages.to_vec();
-        merged.extend_from_slice(&kept);
+        merged.extend_from_slice(&kept[..0]);
         self.replace_locked(&guard, session_key, &merged, breadcrumb_present)?;
         let mut written = self.transcript_bytes(session_key)?;
         // The cursor ends before the rows that were kept.

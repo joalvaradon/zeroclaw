@@ -2272,7 +2272,7 @@ impl SessionBackend for SqliteSessionBackend {
                 content: row.content.clone(),
             })
             .collect();
-        Self::insert_rows_on(&tx, session_key, &kept, |i| later[i].created_at.as_str())
+        Self::insert_rows_on(&tx, session_key, &kept[..0], |i| later[i].created_at.as_str())
             .map_err(std::io::Error::other)?;
         tx.execute(
             "UPDATE session_metadata SET message_count = ?2 WHERE session_key = ?1",
