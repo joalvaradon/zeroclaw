@@ -20374,10 +20374,14 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_parallel_delegation_from_a_read_only_caller_cannot_write() {
-        // `parallel` fans out through workers admitted without the caller's own
-        // act check, so the target's looser profile must not let a read-only
-        // caller write by this route. The call may be refused or the write may
-        // be; either way nothing lands.
+        // The call may be refused or the write may be; either way nothing lands.
+        let (hops, _trace) = parallel_file_write_from(read_only_profile()).await;
+
+        assert!(!hops.mid_workspace.join("probe.txt").exists());
+        assert!(!hops.caller_workspace.join("probe.txt").exists());
+    }
+
+    async fn parallel_file_write_from(caller: RiskProfileConfig) -> (ScriptedHops, String) {
         let hops = scripted_hops_fixture(
             &[
                 chat_completion_tool_call(
@@ -20387,18 +20391,32 @@ mod tests {
                 ),
                 final_text(),
             ],
-            read_only_profile(),
+            caller,
             full_profile_allowing(&["file_write"], &["ls"]),
             full_profile_allowing(&[], &["ls"]),
         )
         .await;
-
-        let _ = hops
+        let outcome = hops
             .tool
             .execute(json!({"parallel": ["mid"], "prompt": "go"}))
             .await;
+        let trace = format!("{outcome:?}");
+        (hops, trace)
+    }
 
-        assert!(!hops.mid_workspace.join("probe.txt").exists());
+    #[tokio::test]
+    async fn bounded_parallel_cross_profile_file_write_lands_in_target_workspace() {
+        // Control for the read-only test below: the same fan-out from a caller
+        // that may act writes in the target's workspace, so that test cannot
+        // pass merely because the fan-out never reaches the tool.
+        let (hops, trace) = parallel_file_write_from(full_profile_allowing(&[], &["ls"])).await;
+
+        assert_eq!(
+            std::fs::read_to_string(hops.mid_workspace.join("probe.txt")).ok(),
+            Some("parallel".to_string()),
+            "{trace} / {:?}",
+            hops.captured.lock().unwrap()
+        );
         assert!(!hops.caller_workspace.join("probe.txt").exists());
     }
 
