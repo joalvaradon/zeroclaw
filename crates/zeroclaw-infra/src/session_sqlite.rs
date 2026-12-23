@@ -819,6 +819,29 @@ impl SqliteSessionBackend {
         Ok(())
     }
 
+    fn last_row_id_on(conn: &Connection, session_key: &str) -> rusqlite::Result<i64> {
+        conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM sessions WHERE session_key = ?1",
+            params![session_key],
+            |row| row.get(0),
+        )
+    }
+
+    /// Whether the row a cursor ends at is still there. `0` marks an empty
+    /// view, which nothing can invalidate.
+    fn has_row_on(conn: &Connection, session_key: &str, id: i64) -> rusqlite::Result<bool> {
+        if id == 0 {
+            return Ok(true);
+        }
+        conn.query_row(
+            "SELECT 1 FROM sessions WHERE session_key = ?1 AND id = ?2",
+            params![session_key, id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|found| found.is_some())
+    }
+
     fn load_messages_on(conn: &Connection, session_key: &str) -> std::io::Result<Vec<ChatMessage>> {
         Ok(Self::load_rows_on(conn, session_key)
             .map_err(std::io::Error::other)?
@@ -2163,6 +2186,131 @@ impl SessionBackend for SqliteSessionBackend {
             }
         }
         tx.commit().map_err(std::io::Error::other)
+    }
+
+    fn read_conversation(
+        &self,
+        session_key: &str,
+    ) -> std::io::Result<crate::session_backend::ConversationView> {
+        use crate::session_backend::{ConversationView, CursorKind, TranscriptCursor};
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(std::io::Error::other)?;
+        let messages = Self::load_messages_on(&tx, session_key)?;
+        let breadcrumb_present = Self::get_session_trim_breadcrumb_on(&tx, session_key)
+            .map_err(std::io::Error::other)?;
+        let last = Self::last_row_id_on(&tx, session_key).map_err(std::io::Error::other)?;
+        Ok(ConversationView {
+            messages,
+            breadcrumb_present,
+            cursor: TranscriptCursor(CursorKind::Row(last)),
+        })
+    }
+
+    fn write_conversation_view(
+        &self,
+        session_key: &str,
+        seen: &crate::session_backend::TranscriptCursor,
+        messages: &[ChatMessage],
+        breadcrumb_present: bool,
+    ) -> std::io::Result<crate::session_backend::ViewWrite> {
+        use crate::session_backend::{CursorKind, TranscriptCursor, ViewWrite};
+        let CursorKind::Row(seen) = seen.0 else {
+            return Ok(ViewWrite::Stale);
+        };
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let exists = tx
+            .query_row(
+                "SELECT 1 FROM session_metadata WHERE session_key = ?1 LIMIT 1",
+                params![session_key],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(std::io::Error::other)?
+            .is_some();
+        if !exists {
+            return Ok(ViewWrite::Missing);
+        }
+        if !Self::has_row_on(&tx, session_key, seen).map_err(std::io::Error::other)? {
+            return Ok(ViewWrite::Stale);
+        }
+        let later: Vec<StoredRow> = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT role, content, created_at FROM sessions \
+                     WHERE session_key = ?1 AND id > ?2 ORDER BY id ASC",
+                )
+                .map_err(std::io::Error::other)?;
+            stmt.query_map(params![session_key, seen], |row| {
+                Ok(StoredRow {
+                    role: row.get(0)?,
+                    content: row.get(1)?,
+                    created_at: row.get(2)?,
+                })
+            })
+            .and_then(Iterator::collect)
+            .map_err(std::io::Error::other)?
+        };
+        // Lift the later rows out, rewrite what the writer saw, put them back
+        // behind it with their own times.
+        tx.execute(
+            "DELETE FROM sessions WHERE session_key = ?1 AND id > ?2",
+            params![session_key, seen],
+        )
+        .map_err(std::io::Error::other)?;
+        Self::rewrite_messages_on(&tx, session_key, messages, Some(breadcrumb_present))
+            .map_err(std::io::Error::other)?;
+        Self::set_session_trim_breadcrumb_on(&tx, session_key, breadcrumb_present)
+            .map_err(std::io::Error::other)?;
+        let cursor = Self::last_row_id_on(&tx, session_key).map_err(std::io::Error::other)?;
+        let kept: Vec<ChatMessage> = later
+            .iter()
+            .map(|row| ChatMessage {
+                role: row.role.clone(),
+                content: row.content.clone(),
+            })
+            .collect();
+        Self::insert_rows_on(&tx, session_key, &kept, |i| later[i].created_at.as_str())
+            .map_err(std::io::Error::other)?;
+        tx.execute(
+            "UPDATE session_metadata SET message_count = ?2 WHERE session_key = ?1",
+            params![session_key, (messages.len() + kept.len()) as i64],
+        )
+        .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(ViewWrite::Written {
+            cursor: TranscriptCursor(CursorKind::Row(cursor)),
+            kept,
+        })
+    }
+
+    fn advance_cursor(
+        &self,
+        session_key: &str,
+        seen: &crate::session_backend::TranscriptCursor,
+        rows: usize,
+    ) -> std::io::Result<Option<crate::session_backend::TranscriptCursor>> {
+        use crate::session_backend::{CursorKind, TranscriptCursor};
+        let CursorKind::Row(seen) = seen.0 else {
+            return Ok(None);
+        };
+        let conn = self.conn.lock();
+        if !Self::has_row_on(&conn, session_key, seen).map_err(std::io::Error::other)? {
+            return Ok(None);
+        }
+        let later: Vec<i64> = conn
+            .prepare_cached(
+                "SELECT id FROM sessions WHERE session_key = ?1 AND id > ?2 ORDER BY id",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(params![session_key, seen], |row| row.get(0))
+                    .and_then(Iterator::collect)
+            })
+            .map_err(std::io::Error::other)?;
+        Ok((later.len() == rows)
+            .then(|| TranscriptCursor(CursorKind::Row(later.last().copied().unwrap_or(seen)))))
     }
 
     /// Existence-guarded replacement in one transaction: when the metadata
@@ -8715,6 +8863,63 @@ mod tests {
 
         assert_eq!(seen, [1, 0]);
         assert!(SessionBackend::try_load(&store, "s").unwrap().is_empty());
+    }
+
+    fn texts(backend: &SqliteSessionBackend, key: &str) -> Vec<String> {
+        crate::session_backend::SessionBackend::try_load(backend, key)
+            .unwrap()
+            .into_iter()
+            .map(|message| message.content)
+            .collect()
+    }
+
+    #[test]
+    fn a_view_write_keeps_the_rows_that_followed_the_view() {
+        use crate::session_backend::{SessionBackend, ViewWrite};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SqliteSessionBackend::new(tmp.path()).unwrap();
+        for text in ["old", "same", "same"] {
+            SessionBackend::append(&store, "s", &ChatMessage::user(text)).unwrap();
+        }
+        let view = store.read_conversation("s").unwrap();
+        // Identical to the last row seen: content cannot tell them apart.
+        SessionBackend::append(&store, "s", &ChatMessage::user("same")).unwrap();
+
+        let outcome = store
+            .write_conversation_view("s", &view.cursor, &[ChatMessage::user("same")], false)
+            .unwrap();
+
+        let ViewWrite::Written { cursor, kept } = outcome else {
+            panic!("expected a write, got {outcome:?}");
+        };
+        assert_eq!(kept.len(), 1);
+        assert_eq!(texts(&store, "s"), ["same", "same"]);
+        assert!(store.advance_cursor("s", &cursor, 0).unwrap().is_none());
+        assert!(store.advance_cursor("s", &cursor, 1).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_view_of_a_reset_or_deleted_session_writes_nothing() {
+        use crate::session_backend::{SessionBackend, ViewWrite};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SqliteSessionBackend::new(tmp.path()).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("before")).unwrap();
+        let view = store.read_conversation("s").unwrap();
+
+        SessionBackend::clear_messages(&store, "s").unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("after the reset")).unwrap();
+        let outcome = store
+            .write_conversation_view("s", &view.cursor, &[ChatMessage::user("before")], false)
+            .unwrap();
+        assert!(matches!(outcome, ViewWrite::Stale), "{outcome:?}");
+        assert_eq!(texts(&store, "s"), ["after the reset"]);
+
+        SessionBackend::delete_session(&store, "s").unwrap();
+        let outcome = store
+            .write_conversation_view("s", &view.cursor, &[ChatMessage::user("before")], false)
+            .unwrap();
+        assert!(matches!(outcome, ViewWrite::Missing), "{outcome:?}");
+        assert!(SessionBackend::list_sessions(&store).is_empty());
     }
 
     #[test]
