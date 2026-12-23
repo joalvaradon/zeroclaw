@@ -915,50 +915,93 @@ fn advance_seen(ctx: &ChannelRuntimeContext, sender_key: &str, rows: usize) -> S
     }
 }
 
-/// Drop a cache the store has moved past (another writer appended, or the
-/// session was reset), so it is reloaded before the next turn builds on it.
-/// The caller holds the persist lock.
-fn drop_cache_if_store_moved(ctx: &ChannelRuntimeContext, sender_key: &str) {
+/// Reload a cache the store has moved past: another writer appended, the
+/// session was reset, or the cache was dropped. Read-only, because closing an
+/// unanswered row and capping the store belong to restart recovery, and here
+/// the last user row may be another agent's message or a turn still running.
+/// The caller holds the persist lock. `false` means there is no usable cache.
+fn refresh_tracked_cache(ctx: &ChannelRuntimeContext, sender_key: &str) -> bool {
     let Some(ref store) = ctx.session_store else {
-        return;
+        return true;
     };
-    let current = match acquire_persist_lock(ctx, sender_key).seen() {
-        Seen::Untracked => true,
-        Seen::At(cursor) => matches!(store.advance_cursor(sender_key, &cursor, 0), Ok(Some(_))),
-        Seen::Lost => false,
+    let slot = acquire_persist_lock(ctx, sender_key);
+    let cached = ctx
+        .conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(sender_key)
+        .is_some();
+    let warn = |error: &std::io::Error| {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({
+                    "sender_key": sender_key,
+                    "error": format!("{}", error),
+                })),
+            "Could not check the stored transcript; keeping the cached history"
+        );
     };
-    if !current {
-        ctx.conversation_histories
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop(sender_key);
-        ctx.history_crumb_flags
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop(sender_key);
+    match slot.seen() {
+        Seen::Untracked => return cached,
+        Seen::At(cursor) if cached => match store.advance_cursor(sender_key, &cursor, 0) {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            // Unreadable is not moved: run on the cache and ask again later.
+            Err(error) => {
+                warn(&error);
+                return true;
+            }
+        },
+        Seen::At(_) | Seen::Lost => {}
+    }
+    match store.read_conversation(sender_key) {
+        Ok(view) => {
+            let crumb = view
+                .breadcrumb_present
+                .unwrap_or_else(|| view.messages.first().is_some_and(is_breadcrumb_row));
+            ctx.history_crumb_flags
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(sender_key.to_string(), crumb);
+            ctx.conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(sender_key.to_string(), view.messages);
+            slot.set_seen(Seen::At(view.cursor));
+            true
+        }
+        Err(error) => {
+            warn(&error);
+            cached
+        }
     }
 }
 
-/// The rows to cache for a transcript hydration just reconciled, tying the
-/// cache to the read they come from. `hydrated` is used when that read fails.
+/// The rows and breadcrumb flag to cache for a transcript hydration just
+/// reconciled, tying the cache to the read they come from. `hydrated` is used
+/// when that read fails.
 fn view_to_cache(
     ctx: &ChannelRuntimeContext,
     sender_key: &str,
     hydrated: Vec<ChatMessage>,
-) -> Vec<ChatMessage> {
+    crumb: bool,
+) -> (Vec<ChatMessage>, bool) {
     let slot = acquire_persist_lock(ctx, sender_key);
     match ctx
         .session_store
         .as_ref()
         .map(|store| store.read_conversation(sender_key))
     {
-        Some(Ok(view)) if !view.messages.is_empty() => {
+        Some(Ok(view)) => {
             slot.set_seen(Seen::At(view.cursor));
-            view.messages
+            let crumb = view.breadcrumb_present.unwrap_or(crumb);
+            (view.messages, crumb)
         }
         _ => {
             slot.set_seen(Seen::Lost);
-            hydrated
+            (hydrated, crumb)
         }
     }
 }
@@ -4521,6 +4564,14 @@ fn hydrate_sender_history_if_missing(ctx: &ChannelRuntimeContext, sender_key: &s
             .unwrap_or_else(|e| e.into_inner())
             .peek(sender_key)
             .is_none();
+        // A session this process has already read is reloaded without the
+        // restart recovery below.
+        if missing
+            && acquire_persist_lock(ctx, sender_key).seen() != Seen::Untracked
+            && refresh_tracked_cache(ctx, sender_key)
+        {
+            return true;
+        }
         // When the durable transcript and its provenance cannot both be
         // verified, the turn must not run with only the new message and must
         // not install a new-message-only cache or durable overwrite: leave
@@ -4529,11 +4580,12 @@ fn hydrate_sender_history_if_missing(ctx: &ChannelRuntimeContext, sender_key: &s
         if missing && let Some(ref store) = ctx.session_store {
             match hydrate_session_transcript(store.as_ref(), sender_key) {
                 Ok(Some(hydrated)) => {
+                    let (messages, crumb) =
+                        view_to_cache(ctx, sender_key, hydrated.messages, hydrated.crumb_present);
                     ctx.history_crumb_flags
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .put(sender_key.to_string(), hydrated.crumb_present);
-                    let messages = view_to_cache(ctx, sender_key, hydrated.messages);
+                        .put(sender_key.to_string(), crumb);
                     ctx.conversation_histories
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -4570,11 +4622,12 @@ fn hydrate_sender_history_if_missing(ctx: &ChannelRuntimeContext, sender_key: &s
                                 &fallback,
                             ) {
                                 Ok(flag) => {
+                                    let (fallback, flag) =
+                                        view_to_cache(ctx, sender_key, fallback, flag);
                                     ctx.history_crumb_flags
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .put(sender_key.to_string(), flag);
-                                    let fallback = view_to_cache(ctx, sender_key, fallback);
                                     ctx.conversation_histories
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
@@ -4687,7 +4740,7 @@ fn append_sender_turn_admitted(
     let _lock = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
 
     if inbound {
-        drop_cache_if_store_moved(ctx, sender_key);
+        refresh_tracked_cache(ctx, sender_key);
     }
     if !hydrate_sender_history_if_missing(ctx, sender_key) {
         return None;
@@ -20529,7 +20582,12 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             else {
                 continue;
             };
-            let mut msgs = view_to_cache(target_ctx, &m.key, hydrated_session.messages);
+            let (mut msgs, crumb_present) = view_to_cache(
+                target_ctx,
+                &m.key,
+                hydrated_session.messages,
+                hydrated_session.crumb_present,
+            );
             if hydrated_session.orphan_closed {
                 orphans_closed += 1;
             }
@@ -20542,7 +20600,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                 .history_crumb_flags
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .put(m.key.clone(), hydrated_session.crumb_present);
+                .put(m.key.clone(), crumb_present);
 
             let mut histories = target_ctx
                 .conversation_histories

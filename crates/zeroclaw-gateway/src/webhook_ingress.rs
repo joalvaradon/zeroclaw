@@ -638,8 +638,7 @@ fn trim_webhook_transcript(transcript: &mut Vec<zeroclaw_providers::ChatMessage>
 ///
 /// A read error (transcript or provenance) is surfaced as `Err` so the caller
 /// can fail closed: an unreadable transcript must not be treated as empty, or
-/// the next `replace_conversation_state` would overwrite durable state it could
-/// not see.
+/// the agent would answer without the room's history.
 fn load_webhook_history(
     backend: Option<&dyn zeroclaw_infra::session_backend::SessionBackend>,
     history_key: &str,

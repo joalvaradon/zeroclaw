@@ -100,10 +100,14 @@ fn bytes_after<'a>(
     (bytes.len() >= length && prefix_cursor(&bytes[..length]) == *seen).then(|| &bytes[length..])
 }
 
-fn parse_rows(bytes: &[u8]) -> Vec<ChatMessage> {
+fn parse_rows(bytes: &[u8]) -> std::io::Result<Vec<ChatMessage>> {
     bytes
         .split(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice(line).ok())
+        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+        .map(|line| {
+            serde_json::from_slice(line)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        })
         .collect()
 }
 
@@ -994,7 +998,12 @@ impl SessionBackend for SessionStore {
             .open(&path)?;
         let previous = file.metadata()?.len();
         if let Err(error) = file.write_all(&lines) {
-            let _ = file.set_len(previous);
+            drop(file);
+            // An append-mode handle may not truncate on every platform.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_len(previous)?;
             return Err(error);
         }
         Ok(())
@@ -1132,7 +1141,7 @@ impl SessionBackend for SessionStore {
         let Some(later) = bytes_after(&bytes, seen) else {
             return Ok(ViewWrite::Stale);
         };
-        let kept = parse_rows(later);
+        let kept = parse_rows(later)?;
         let mut merged = messages.to_vec();
         merged.extend_from_slice(&kept);
         self.replace_locked(&guard, session_key, &merged, breadcrumb_present)?;
@@ -1158,9 +1167,10 @@ impl SessionBackend for SessionStore {
     ) -> std::io::Result<Option<crate::session_backend::TranscriptCursor>> {
         let _guard = self.mutation_guard()?;
         let bytes = self.transcript_bytes(session_key)?;
-        Ok(bytes_after(&bytes, seen)
-            .filter(|later| parse_rows(later).len() == rows)
-            .map(|_| prefix_cursor(&bytes)))
+        let Some(later) = bytes_after(&bytes, seen) else {
+            return Ok(None);
+        };
+        Ok((parse_rows(later)?.len() == rows).then(|| prefix_cursor(&bytes)))
     }
 
     fn replace_conversation_state_if_exists(

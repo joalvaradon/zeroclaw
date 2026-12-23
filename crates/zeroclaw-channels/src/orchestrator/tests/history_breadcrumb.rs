@@ -490,3 +490,64 @@ fn a_row_sent_during_a_trimming_turn_is_kept_and_seen_next_turn() {
         assert_eq!(count(&stored, "second follow-up"), 1, "{stored:?}");
     });
 }
+
+/// A row another agent sent between two turns is not a turn a restart cut off:
+/// reloading it writes nothing, and the model reads it with the next message.
+#[test]
+fn a_row_sent_between_turns_is_read_without_closing_it_as_interrupted() {
+    run_channel_dispatch_test(|| async {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        let key = conversation_history_key(&user_message("m0", ""));
+        let provider = Arc::new(RecordingProvider::default());
+        let ctx = test_channel_ctx_with_backend_channel_and_provider(
+            Arc::clone(&backend) as Arc<dyn SessionBackend>,
+            Arc::new(RecordingChannel::default()),
+            Arc::clone(&provider) as Arc<dyn ModelProvider>,
+            50_000,
+        );
+
+        process_channel_message(
+            Arc::clone(&ctx),
+            user_message("m1", "first question"),
+            CancellationToken::new(),
+        )
+        .await;
+        // Past the cold-start cap, so a reload that rewrites would truncate.
+        for index in 0..MAX_CHANNEL_HISTORY {
+            backend
+                .append(&key, &ChatMessage::assistant(format!("filler {index}")))
+                .unwrap();
+        }
+        backend
+            .append(&key, &ChatMessage::user("SENT between turns"))
+            .unwrap();
+        let before = backend.load(&key).len();
+        process_channel_message(
+            ctx,
+            user_message("m2", "second question"),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let stored = backend.load(&key);
+        assert_eq!(stored.len(), before + 2, "{stored:?}");
+        assert!(
+            stored
+                .iter()
+                .all(|row| !row.content.contains("[Session interrupted")),
+            "{stored:?}"
+        );
+        let request = provider
+            .requests
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("the second turn reaches the model");
+        let last = request.last().unwrap();
+        assert_eq!(last.role, "user");
+        assert!(last.content.contains("SENT between turns"), "{request:?}");
+        assert!(last.content.contains("second question"), "{request:?}");
+    });
+}
