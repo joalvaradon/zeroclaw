@@ -4443,8 +4443,7 @@ fn hydrate_sender_history_if_missing(ctx: &ChannelRuntimeContext, sender_key: &s
                     // No durable transcript: fall through and seed empty below.
                 }
                 Err(_) => {
-                    // Reconciliation failed, but a durable transcript exists
-                    // unless the store could not be opened for the attempt.
+                    // Reconciliation failed; a durable transcript may exist.
                     // Install a verified durable fallback — a fresh load
                     // plus provenance resolution — instead of seeding an
                     // empty cache: the provider must not lose its context
@@ -19358,9 +19357,8 @@ fn hydrate_session_transcript(
     session_key: &str,
 ) -> Result<Option<HydratedSession>, HydrationFailed> {
     let mut hydrated = None;
-    // The read, the decision and the write are one backend step: a message
-    // appended meanwhile lands after the reconciled transcript instead of
-    // being overwritten by it.
+    // The built-in backends write only a decision taken on the rows they
+    // replace, so a message appended meanwhile is not overwritten here.
     let outcome = store.reconcile_conversation_state(session_key, &mut |msgs, durable_crumb| {
         if msgs.is_empty() {
             // Deleted since the backend's first look: there is nothing to restore.

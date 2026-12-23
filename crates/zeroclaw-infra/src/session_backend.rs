@@ -301,7 +301,7 @@ pub enum StaleSettlement {
 }
 
 /// What [`SessionBackend::reconcile_conversation_state`] should write, decided
-/// from a transcript and breadcrumb flag read under the same guard.
+/// from the transcript and breadcrumb flag it was handed.
 #[derive(Debug)]
 pub enum ConversationReconciliation {
     /// Leave the durable state as it is.
@@ -1007,13 +1007,14 @@ pub trait SessionBackend: Send + Sync {
     }
 
     /// Read a session's transcript and breadcrumb flag, let `decide` choose
-    /// the correction, and write it. A write is made from a decision taken on
-    /// the state it replaces: no other write to the session lands between
-    /// that read and the write.
+    /// the correction, and write it. A backend that overrides this writes only
+    /// a decision taken on the state it replaces, with no other write to the
+    /// session in between.
     ///
     /// Nothing is created for an empty or missing transcript, and `decide` is
     /// not called for one. It may be called twice: a first look that takes no
-    /// write lock, then the guarded one. If the transcript is gone by then,
+    /// write lock, whose `Unchanged` is final, then the guarded one. If the
+    /// transcript is gone by then,
     /// the second call receives an empty one and nothing is written. It runs
     /// with the backend's guard possibly held and must not reenter storage.
     ///
