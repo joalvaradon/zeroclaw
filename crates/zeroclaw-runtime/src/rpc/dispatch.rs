@@ -6117,6 +6117,7 @@ impl RpcDispatcher {
         }
 
         // Prepare replacement history without touching the original Agent.
+        let mut transcript_mark = None;
         let prepared = async {
             let mut agent = candidate_agent.lock().await;
             let mut message_count = 0;
@@ -6453,6 +6454,12 @@ impl RpcDispatcher {
                 .await?;
         } else {
             self.ctx.sessions.set_plan(&session_id, plan).await;
+        }
+        if transcript_mark.is_some() {
+            self.ctx
+                .sessions
+                .set_transcript_mark(&session_id, transcript_mark)
+                .await;
         }
         let published_generation = self
             .session_generation_for_agent(&session_id, &candidate_agent)
