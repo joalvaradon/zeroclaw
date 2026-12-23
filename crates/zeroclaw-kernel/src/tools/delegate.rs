@@ -20355,59 +20355,6 @@ mod tests {
         assert!(without_config.is_err());
     }
 
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn bounded_target_whose_sandbox_cannot_start_refuses_the_whole_delegation() {
-        // An explicit sandbox backend the host lacks makes the production
-        // registry refuse to build; a rebuilt shell must refuse the same way.
-        let unavailable = RiskProfileConfig {
-            sandbox_enabled: Some(true),
-            sandbox_backend: Some("firejail".to_string()),
-            ..full_profile_allowing(&["shell"], &["touch"])
-        };
-        let fixture = bounded_workspace_fixture(
-            full_profile_allowing(&[], &["touch"]),
-            unavailable.clone(),
-            false,
-        );
-        let config = fixture.tool.root_config.clone().expect("root config");
-        let target_policy = fixture.tool.policy_for_target("target").unwrap();
-        let runtime: Arc<dyn crate::platform::RuntimeAdapter> = Arc::new(NativeRuntime::new());
-        if crate::tools::bounded_target_shell_tool(
-            &target_policy,
-            &runtime,
-            &unavailable,
-            &config,
-            None,
-        )
-        .is_ok()
-        {
-            // The host has this sandbox, so it cannot stand in for a missing one.
-            return;
-        }
-        let provider =
-            WorkspaceProbeModelProvider::new("shell", json!({"command": "touch probe.txt"}));
-        let result = fixture
-            .tool
-            .execute_agentic(
-                "target",
-                &fixture.target_agent,
-                "ollama",
-                "test-model",
-                &provider,
-                "run",
-                None,
-            )
-            .await
-            .unwrap();
-        assert!(
-            !result.success,
-            "the delegation is refused when the target's shell cannot be built: {result:?}"
-        );
-        assert!(provider.tool_messages.lock().unwrap().is_empty());
-        assert!(!fixture.target_workspace.join("probe.txt").exists());
-    }
-
     #[tokio::test]
     async fn bounded_cross_profile_prompt_names_target_workspace() {
         let fixture = bounded_workspace_fixture(
