@@ -601,7 +601,9 @@ fn trim_webhook_transcript(transcript: &mut Vec<zeroclaw_providers::ChatMessage>
         transcript.remove(0);
     }
     let cap = zeroclaw_channels::orchestrator::MAX_CHANNEL_HISTORY;
-    let turns = transcript.len() / 2;
+    // Rounded up: another writer's row leaves an odd count, which must still
+    // fit the budget.
+    let turns = transcript.len().div_ceil(2);
     // A breadcrumb consumes one message slot, so the turn budget is one lower
     // when a crumb is (or will become) present. Without a crumb the body may
     // use the full `cap`.
