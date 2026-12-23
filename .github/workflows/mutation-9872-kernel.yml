@@ -1,0 +1,118 @@
+# Comprobación por mutación de los tests nuevos de #9872 (zeroclaw-kernel), en el fork.
+#
+# Cada job aplica UNA mutación al código de producción (con aserción de que el texto a
+# cambiar aparece exactamente una vez; si no, el job falla como "mutación no aplicada"),
+# corre los tests y pasa SOLO si los tests esperados fallan (mutación "matada").
+# Un job `info` no espera fallos: imprime qué tests caen, para documentar qué cubre cada línea.
+#
+# Se dispara con un push a una rama `mutation/**` DEL FORK. No es parte del PR.
+# Pins y toolchain: los de ci.yml en origin/master 636cfb3d98 (leídos el 2026-12-23).
+name: Mutation 9872 kernel
+
+on:
+  push:
+    branches: ["mutation/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-9872-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  mutate:
+    name: ${{ matrix.id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: M1-refused-rebuild-does-not-refuse
+            what: "a refused workspace rebuild falls back to the caller's instance"
+            filters: "bounded_refused_workspace_rebuild bounded_workspace_rebuild"
+            expect_fail: "bounded_refused_workspace_rebuild_refuses_the_delegation_before_dispatch"
+          - id: M2-no-ancestor-act-wrap
+            what: "file_write/file_edit rebuilt without the ancestors' act check"
+            filters: "bounded_parallel_delegation_from bounded_cross_profile_file_write_keeps bounded_background_delegation_from"
+            expect_fail: "bounded_cross_profile_file_write_keeps_a_read_only_caller_read_only bounded_parallel_delegation_from_a_read_only_caller_cannot_write"
+          - id: M3-no-caller-command-policy
+            what: "the rebuilt shell ignores the first ancestor's command policy"
+            filters: "bounded_background_shell bounded_cross_profile_shell_keeps_caller bounded_second_hop_shell"
+            expect_fail: "bounded_background_shell_keeps_the_callers_command_policy bounded_cross_profile_shell_keeps_caller_command_policy bounded_second_hop_shell_keeps_the_root_callers_command_policy"
+          - id: M4-info-no-shell-act-check
+            what: "info: the shell's explicit ancestor act check removed (defense in depth)"
+            filters: "bounded_cross_profile_shell_keeps_a_read_only_caller_read_only bounded_second_hop_shell bounded_background_shell"
+            expect_fail: ""
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: mutation-9872-kernel
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - run: git rev-parse HEAD
+      - name: Apply the mutation
+        env:
+          MUTATION_ID: ${{ matrix.id }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          p = 'crates/zeroclaw-kernel/src/tools/delegate.rs'
+          t = open(p, encoding='utf-8').read()
+          mutations = {
+            'M1-refused-rebuild-does-not-refuse': (
+              "Err(()) => return Ok(Self::bounded_tools_refusal(agent_name)),",
+              "Err(()) => tool,"),
+            'M2-no-ancestor-act-wrap': (
+              "                    policies.wrap_act_tool(tool)\n                } else {\n                    tool\n                }",
+              "                    tool\n                } else {\n                    tool\n                }"),
+            'M3-no-caller-command-policy': (
+              "            .iter()\n            .take(self.policies.0.len().saturating_sub(1))\n            .find_map(|policy| {\n                policy\n                    .validate_command_execution_in_dir(",
+              "            .iter()\n            .skip(1)\n            .take(self.policies.0.len().saturating_sub(1))\n            .find_map(|policy| {\n                policy\n                    .validate_command_execution_in_dir("),
+            'M4-info-no-shell-act-check': (
+              "    fn ancestor_refusal(&self, args: &serde_json::Value) -> Option<ToolResult> {\n        if let Some(error) = self\n            .policies\n            .0\n            .iter()\n            .take(self.policies.0.len().saturating_sub(1))",
+              "    fn ancestor_refusal(&self, args: &serde_json::Value) -> Option<ToolResult> {\n        if let Some(error) = self\n            .policies\n            .0\n            .iter()\n            .take(0)"),
+          }
+          old, new = mutations[os.environ['MUTATION_ID']]
+          n = t.count(old)
+          if n != 1:
+              print(f'MUTATION NOT APPLIED: anchor found {n} times', file=sys.stderr)
+              sys.exit(3)
+          open(p, 'w', encoding='utf-8', newline='').write(t.replace(old, new))
+          PY
+          git diff --stat
+          git diff | head -30
+      - name: Run the tests against the mutated code
+        env:
+          FILTERS: ${{ matrix.filters }}
+          EXPECT_FAIL: ${{ matrix.expect_fail }}
+        run: |
+          set +e
+          cargo test --locked -p zeroclaw-kernel --lib -- $FILTERS --test-threads=1 2>&1 | tee "$RUNNER_TEMP/mut.log"
+          if grep -qE "^error(\[|:)|could not compile" "$RUNNER_TEMP/mut.log"; then
+            echo "COMPILE FAILURE under mutation (not a kill)"; exit 2
+          fi
+          echo "---- results"
+          grep -E "^test .* \.\.\. (ok|FAILED)$" "$RUNNER_TEMP/mut.log" | sed 's/^test tools::delegate::tests:://; s/^test tools:://'
+          missing=0
+          for name in $EXPECT_FAIL; do
+            if grep -qE "^test .*::${name} \.\.\. FAILED$" "$RUNNER_TEMP/mut.log"; then
+              echo "KILLED: $name"
+            else
+              echo "SURVIVED: $name"; missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || { echo "a test that should fail under this mutation passed"; exit 1; }
