@@ -2306,8 +2306,12 @@ fn persist_ws_transcript(
             };
             true
         }
-        // Nothing left to persist.
-        Some(ViewWrite::Missing) => true,
+        // Nothing left to persist, and the next turn must not reuse a history
+        // whose session is gone.
+        Some(ViewWrite::Missing) => {
+            watermark.cursor = None;
+            true
+        }
         Some(ViewWrite::Stale) => {
             watermark.cursor = None;
             ::zeroclaw_log::record!(
@@ -2916,7 +2920,7 @@ async fn process_chat_message(
     use zeroclaw_runtime::agent::TurnEvent;
 
     // The caller holds the session permit, which every gateway transcript
-    // writer takes. A socket that connected while a detached turn was still
+    // writer takes; tools such as `sessions_send` do not. A socket that connected while a detached turn was still
     // running, or whose session was deleted and recreated since, seeded its
     // history from a transcript that has since moved; rebuild from the
     // persisted transcript before running on the stale snapshot.
