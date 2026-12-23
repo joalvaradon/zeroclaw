@@ -54362,9 +54362,9 @@ mod tests {
         }
     }
 
-    /// `session/append` seeds the live Agent without moving its view, so the
-    /// next turn rebuilds from the store: the row is neither written twice nor
-    /// lost, and a row from another writer reaches the model.
+    /// `session/append` seeds the live Agent and moves its view; a row from
+    /// another writer then makes the next turn rebuild from the store. Neither
+    /// is written twice or lost, and both reach the model.
     #[tokio::test]
     async fn rpc_chat_turns_neither_duplicate_nor_drop_appended_rows() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -54435,6 +54435,20 @@ mod tests {
             .handle_session_append(&json!({"session_id": sid, "content": "appended note"}))
             .await
             .expect("append");
+        // Without the view moving, the next turn would rebuild and lose the
+        // Agent's structured history.
+        let slot = sessions.transcript_cursor(sid).await.unwrap();
+        let at = slot.lock().unwrap().expect("a turn has read the store");
+        assert!(
+            zeroclaw_infra::session_backend::SessionBackend::advance_cursor(
+                backend.as_ref(),
+                &key,
+                &at,
+                0,
+            )
+            .unwrap()
+            .is_some()
+        );
         zeroclaw_infra::session_backend::SessionBackend::append(
             backend.as_ref(),
             &key,
@@ -54463,6 +54477,75 @@ mod tests {
 
     /// A turn that cannot read the store must leave the Agent's history and
     /// cursor alone, or the next turn writes an emptied history over it.
+    /// The store says the view is stale but cannot be read: neither the
+    /// Agent's history nor its cursor may change.
+    #[test]
+    fn a_failed_rpc_reload_leaves_the_agent_and_its_view_alone() {
+        struct Unreadable;
+        impl zeroclaw_infra::session_backend::SessionBackend for Unreadable {
+            fn load(&self, _key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
+                Vec::new()
+            }
+            fn try_load(
+                &self,
+                _key: &str,
+            ) -> std::io::Result<Vec<zeroclaw_providers::ChatMessage>> {
+                Err(std::io::Error::other("synthetic read failure"))
+            }
+            fn append(
+                &self,
+                _key: &str,
+                _message: &zeroclaw_providers::ChatMessage,
+            ) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn remove_last(&self, _key: &str) -> std::io::Result<bool> {
+                Ok(false)
+            }
+            fn list_sessions(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn advance_cursor(
+                &self,
+                _key: &str,
+                _seen: &TranscriptCursor,
+                _rows: usize,
+            ) -> std::io::Result<Option<TranscriptCursor>> {
+                Ok(None)
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap();
+        let held = rpc_view_of(&store, "rpc_s");
+        let cursor: TranscriptCursorSlot = Arc::new(std::sync::Mutex::new(Some(held)));
+        let mut agent = crate::agent::agent::Agent::builder()
+            .model_provider(Box::new(PromptAttachmentRpcProvider {
+                requests: Default::default(),
+                responses: std::sync::Mutex::new(Vec::new()),
+            }))
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![],
+            ))
+            .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
+            .observer(Arc::new(crate::observability::noop::NoopObserver))
+            .tool_dispatcher(Box::new(crate::agent::dispatcher::XmlToolDispatcher))
+            .workspace_dir(tmp.path().to_path_buf())
+            .exclude_memory(true)
+            .build()
+            .expect("test agent should build");
+        agent.seed_history_with_event(&[zeroclaw_providers::ChatMessage::user("held")]);
+
+        assert!(refresh_rpc_chat_history(&Unreadable, &mut agent, "s", &cursor, false).is_err());
+
+        assert!(
+            zeroclaw_providers::durable_chat_messages(agent.history())
+                .iter()
+                .any(|message| message.content == "held")
+        );
+        assert_eq!(*cursor.lock().unwrap(), Some(held));
+    }
+
     #[tokio::test]
     async fn an_unreadable_store_does_not_let_a_later_rpc_turn_erase_the_transcript() {
         let tmp = tempfile::TempDir::new().unwrap();
