@@ -5,7 +5,7 @@ name: Verify 12279
 
 on:
   push:
-    branches: ["ci/12279-pr2"]
+    branches: ["ci/12279-pr2b"]
 
 permissions:
   contents: read
