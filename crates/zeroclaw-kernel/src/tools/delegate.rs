@@ -20183,7 +20183,7 @@ mod tests {
         assert!(!hops.caller_workspace.join("probe.txt").exists());
     }
 
-    async fn run_background_write(caller: RiskProfileConfig) -> ScriptedHops {
+    async fn run_background_write() -> ScriptedHops {
         // `caller` delegates in the background to `mid`, whose model writes.
         let hops = scripted_hops_fixture(
             &[
@@ -20194,7 +20194,7 @@ mod tests {
                 ),
                 final_text(),
             ],
-            caller,
+            full_profile_allowing(&[], &["ls"]),
             full_profile_allowing(&["file_write"], &["ls"]),
             full_profile_allowing(&[], &["ls"]),
         )
@@ -20224,7 +20224,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_background_cross_profile_file_write_lands_in_target_workspace() {
-        let hops = run_background_write(full_profile_allowing(&[], &["ls"])).await;
+        let hops = run_background_write().await;
 
         assert_eq!(
             std::fs::read_to_string(hops.mid_workspace.join("probe.txt")).ok(),
@@ -20236,20 +20236,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bounded_background_cross_profile_write_keeps_a_read_only_caller_read_only() {
-        let hops = run_background_write(read_only_profile()).await;
-
+    async fn bounded_background_delegation_from_a_read_only_caller_is_refused_up_front() {
+        // A read-only caller cannot start a delegation at all, so the target's
+        // looser profile never gets a chance to write for it.
+        let hops = scripted_hops_fixture(
+            &[
+                chat_completion_tool_call(
+                    "file_write",
+                    "call_bg",
+                    json!({"path": "probe.txt", "content": "background"}),
+                ),
+                final_text(),
+            ],
+            read_only_profile(),
+            full_profile_allowing(&["file_write"], &["ls"]),
+            full_profile_allowing(&[], &["ls"]),
+        )
+        .await;
+        let result = hops
+            .tool
+            .execute(json!({"agent": "mid", "prompt": "run", "background": true}))
+            .await
+            .unwrap();
+        assert!(!result.success, "{result:?}");
+        assert!(
+            result.error.unwrap_or_default().contains("read-only"),
+            "the refusal names the read-only mode"
+        );
         assert!(!hops.mid_workspace.join("probe.txt").exists());
         assert!(!hops.caller_workspace.join("probe.txt").exists());
-        assert!(
-            hops.captured
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|body| body.contains("read-only")),
-            "the worker's refusal names the read-only authority: {:?}",
-            hops.captured.lock().unwrap()
-        );
+        assert!(hops.captured.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
