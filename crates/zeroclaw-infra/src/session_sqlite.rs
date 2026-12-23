@@ -819,6 +819,17 @@ impl SqliteSessionBackend {
         Ok(())
     }
 
+    fn load_messages_on(conn: &Connection, session_key: &str) -> std::io::Result<Vec<ChatMessage>> {
+        Ok(Self::load_rows_on(conn, session_key)
+            .map_err(std::io::Error::other)?
+            .into_iter()
+            .map(|row| ChatMessage {
+                role: row.role,
+                content: row.content,
+            })
+            .collect())
+    }
+
     fn load_rows_on(conn: &Connection, session_key: &str) -> rusqlite::Result<Vec<StoredRow>> {
         let mut stmt = conn.prepare_cached(
             "SELECT role, content, created_at FROM sessions WHERE session_key = ?1 ORDER BY id ASC",
@@ -2098,17 +2109,27 @@ impl SessionBackend for SqliteSessionBackend {
     ) -> std::io::Result<()> {
         use crate::session_backend::ConversationReconciliation;
         let mut conn = self.conn.lock();
+        {
+            // A first look in a read transaction: a transcript that needs no
+            // correction never waits for the write lock.
+            let tx = conn.transaction().map_err(std::io::Error::other)?;
+            let messages = Self::load_messages_on(&tx, session_key)?;
+            if messages.is_empty() {
+                return Ok(());
+            }
+            let breadcrumb = Self::get_session_trim_breadcrumb_on(&tx, session_key)
+                .map_err(std::io::Error::other)?;
+            if matches!(
+                decide(messages, breadcrumb),
+                ConversationReconciliation::Unchanged
+            ) {
+                return Ok(());
+            }
+        }
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(std::io::Error::other)?;
-        let messages: Vec<ChatMessage> = Self::load_rows_on(&tx, session_key)
-            .map_err(std::io::Error::other)?
-            .into_iter()
-            .map(|row| ChatMessage {
-                role: row.role,
-                content: row.content,
-            })
-            .collect();
+        let messages = Self::load_messages_on(&tx, session_key)?;
         if messages.is_empty() {
             return Ok(());
         }
@@ -2151,6 +2172,44 @@ impl SessionBackend for SqliteSessionBackend {
     /// probe and both writes are atomic with respect to it. A genuine query
     /// failure (anything other than "no such row") is still an error, not a
     /// silent skip: only a missing row means "deleted".
+    fn replace_conversation_state_keeping_appends(
+        &self,
+        session_key: &str,
+        mark: &crate::session_backend::TranscriptMark,
+        messages: &[ChatMessage],
+        breadcrumb_present: bool,
+        only_if_exists: bool,
+    ) -> std::io::Result<Option<Vec<ChatMessage>>> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        if only_if_exists {
+            let exists = tx
+                .query_row(
+                    "SELECT 1 FROM session_metadata WHERE session_key = ?1 LIMIT 1",
+                    params![session_key],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(std::io::Error::other)?
+                .is_some();
+            if !exists {
+                return Ok(None);
+            }
+        }
+        let stored = Self::load_messages_on(&tx, session_key)?;
+        let kept = mark.appended_since(&stored).to_vec();
+        let mut merged = messages.to_vec();
+        merged.extend_from_slice(&kept);
+        Self::rewrite_messages_on(&tx, session_key, &merged, Some(breadcrumb_present))
+            .map_err(std::io::Error::other)?;
+        Self::set_session_trim_breadcrumb_on(&tx, session_key, breadcrumb_present)
+            .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(Some(kept))
+    }
+
     fn replace_conversation_state_if_exists(
         &self,
         session_key: &str,
@@ -8616,38 +8675,106 @@ mod tests {
         use crate::session_backend::{ConversationReconciliation, SessionBackend};
         let tmp = tempfile::TempDir::new().unwrap();
         let store = SqliteSessionBackend::new(tmp.path()).unwrap();
-        let other = std::sync::Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
         SessionBackend::append(&store, "s", &ChatMessage::user("old")).unwrap();
         SessionBackend::append(&store, "s", &ChatMessage::assistant("kept")).unwrap();
+        let other = Connection::open(SqliteSessionBackend::db_path(tmp.path())).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
 
-        let mut writer = None;
+        let mut calls = 0;
         store
             .reconcile_conversation_state("s", &mut |messages, _| {
-                let other = other.clone();
-                let handle = std::thread::spawn(move || {
-                    SessionBackend::append(other.as_ref(), "s", &ChatMessage::user("meanwhile"))
-                        .unwrap();
-                });
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                assert!(
-                    !handle.is_finished(),
-                    "the writer must wait for the reconciliation"
-                );
-                writer = Some(handle);
+                calls += 1;
+                if calls == 2 {
+                    assert!(
+                        other.execute_batch("BEGIN IMMEDIATE").is_err(),
+                        "no writer may get in between the read and the write"
+                    );
+                }
                 ConversationReconciliation::Replace {
                     messages: messages[1..].to_vec(),
                     breadcrumb_present: false,
                 }
             })
             .unwrap();
-        writer.expect("the decision must run").join().unwrap();
 
+        assert_eq!(calls, 2);
+        assert_eq!(SessionBackend::try_load(&store, "s").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reconcile_leaves_the_transcript_when_its_write_fails() {
+        use crate::session_backend::{ConversationReconciliation, SessionBackend};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SqliteSessionBackend::new(tmp.path()).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("old")).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::assistant("kept")).unwrap();
+        Connection::open(SqliteSessionBackend::db_path(tmp.path()))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_rows BEFORE INSERT ON sessions \
+                 BEGIN SELECT RAISE(ABORT, 'forced'); END;",
+            )
+            .unwrap();
+
+        let outcome = store.reconcile_conversation_state("s", &mut |messages, _| {
+            ConversationReconciliation::Replace {
+                messages: messages[1..].to_vec(),
+                breadcrumb_present: false,
+            }
+        });
+
+        assert!(outcome.is_err());
+        assert_eq!(SessionBackend::try_load(&store, "s").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn keeping_appends_keeps_rows_written_after_the_mark() {
+        use crate::session_backend::{SessionBackend, TranscriptMark};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SqliteSessionBackend::new(tmp.path()).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("old")).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::assistant("seen")).unwrap();
+        let mark = TranscriptMark::of(&SessionBackend::try_load(&store, "s").unwrap());
+        SessionBackend::append(&store, "s", &ChatMessage::user("meanwhile")).unwrap();
+
+        let kept = store
+            .replace_conversation_state_keeping_appends(
+                "s",
+                &mark,
+                &[ChatMessage::assistant("seen")],
+                false,
+                true,
+            )
+            .unwrap()
+            .expect("the session exists");
+
+        assert_eq!(kept.len(), 1);
         let stored: Vec<String> = SessionBackend::try_load(&store, "s")
             .unwrap()
             .into_iter()
             .map(|message| message.content)
             .collect();
-        assert_eq!(stored, ["kept", "meanwhile"]);
+        assert_eq!(stored, ["seen", "meanwhile"]);
+    }
+
+    #[test]
+    fn keeping_appends_does_not_recreate_a_deleted_session() {
+        use crate::session_backend::{SessionBackend, TranscriptMark};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SqliteSessionBackend::new(tmp.path()).unwrap();
+
+        let outcome = store
+            .replace_conversation_state_keeping_appends(
+                "gone",
+                &TranscriptMark::default(),
+                &[ChatMessage::user("late")],
+                false,
+                true,
+            )
+            .unwrap();
+
+        assert!(outcome.is_none());
+        assert!(SessionBackend::list_sessions(&store).is_empty());
     }
 
     #[test]

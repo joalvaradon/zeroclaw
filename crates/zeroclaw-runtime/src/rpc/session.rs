@@ -178,6 +178,10 @@ pub struct RpcSession {
     /// by unscoped connections (shared operator, admin): such sessions are
     /// visible to unscoped connections and invisible to scoped principals.
     pub owner_principal_id: Option<String>,
+
+    /// How far into the durable chat transcript the Agent's history reaches,
+    /// so a write of that history keeps rows appended by another writer.
+    transcript_mark: Option<zeroclaw_infra::session_backend::TranscriptMark>,
 }
 
 /// Where a session's durable row lives. Exactly one durable location is
@@ -271,6 +275,7 @@ impl RpcSession {
             generation: 0,
             pending_generation: None,
             owner_principal_id: None,
+            transcript_mark: None,
         }
     }
 
@@ -1422,6 +1427,27 @@ impl SessionStore {
     #[cfg(not(test))]
     #[inline(always)]
     pub(crate) fn run_test_upload_written_hook(&self) {}
+
+    pub(crate) async fn transcript_mark(
+        &self,
+        id: &str,
+    ) -> Option<zeroclaw_infra::session_backend::TranscriptMark> {
+        self.sessions
+            .lock()
+            .await
+            .get(id)
+            .and_then(|session| session.transcript_mark.clone())
+    }
+
+    pub(crate) async fn set_transcript_mark(
+        &self,
+        id: &str,
+        mark: Option<zeroclaw_infra::session_backend::TranscriptMark>,
+    ) {
+        if let Some(session) = self.sessions.lock().await.get_mut(id) {
+            session.transcript_mark = mark;
+        }
+    }
 
     pub async fn touch(&self, id: &str) {
         if let Some(s) = self.sessions.lock().await.get_mut(id) {

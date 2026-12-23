@@ -2255,6 +2255,7 @@ fn replace_conversation_state_unless_deleted(
     durable: &[zeroclaw_providers::ChatMessage],
     breadcrumb_present: bool,
     session_prompts_enabled: bool,
+    mark: &mut Option<zeroclaw_infra::session_backend::TranscriptMark>,
 ) -> bool {
     // The canonical in-memory history remains provider-visible, but durable
     // transcripts always honor host-marked sensitivity, even after a live
@@ -2264,8 +2265,28 @@ fn replace_conversation_state_unless_deleted(
         durable,
         session_prompts_enabled,
     );
-    match backend.replace_conversation_state_if_exists(session_key, &redacted, breadcrumb_present) {
-        Ok(_) => true,
+    let written = match mark.as_ref() {
+        Some(mark) => backend
+            .replace_conversation_state_keeping_appends(
+                session_key,
+                mark,
+                &redacted,
+                breadcrumb_present,
+                true,
+            )
+            .map(|_| ()),
+        None => backend
+            .replace_conversation_state_if_exists(session_key, &redacted, breadcrumb_present)
+            .map(|_| ()),
+    };
+    // The next write of this view keeps what another writer appends after it.
+    if written.is_ok() && mark.is_some() {
+        *mark = Some(zeroclaw_infra::session_backend::TranscriptMark::of(
+            &redacted,
+        ));
+    }
+    match written {
+        Ok(()) => true,
         Err(e) => {
             ::zeroclaw_log::record!(
                 WARN,
@@ -2293,6 +2314,7 @@ fn persist_agent_conversation_state(
     session_key: &str,
     agent: &zeroclaw_runtime::agent::Agent,
     session_prompts_enabled: bool,
+    mark: &mut Option<zeroclaw_infra::session_backend::TranscriptMark>,
 ) -> bool {
     let durable = zeroclaw_providers::durable_chat_messages(agent.history());
     replace_conversation_state_unless_deleted(
@@ -2301,6 +2323,7 @@ fn persist_agent_conversation_state(
         &durable,
         agent.history_has_trim_breadcrumb(),
         session_prompts_enabled,
+        mark,
     )
 }
 
@@ -2393,7 +2416,16 @@ fn restore_agent_history(
         && let Some(backend) = backend
         && backend.session_exists(session_key)
     {
-        if !persist_agent_conversation_state(backend, session_key, agent, session_prompts_enabled) {
+        let mut mark = Some(zeroclaw_infra::session_backend::TranscriptMark::of(
+            messages,
+        ));
+        if !persist_agent_conversation_state(
+            backend,
+            session_key,
+            agent,
+            session_prompts_enabled,
+            &mut mark,
+        ) {
             return Err(());
         }
         persisted = true;
@@ -2936,6 +2968,13 @@ async fn process_chat_message(
             }
         }
     }
+    // What the history reflects as the turn starts. A row another writer
+    // appends from here on must survive the write that ends the turn.
+    let mut transcript_mark = state
+        .session_backend
+        .as_ref()
+        .and_then(|backend| backend.try_load(session_key).ok())
+        .map(|rows| zeroclaw_infra::session_backend::TranscriptMark::of(&rows));
     let session_prompts_enabled = state.config.read().channels.session_prompts_enabled;
     let mut session_prompt_owner = None;
     let attachments = if session_prompts_enabled {
@@ -3445,6 +3484,7 @@ async fn process_chat_message(
                 &durable,
                 crumb,
                 session_prompts_enabled,
+                &mut transcript_mark,
             );
             *persisted_watermark = PersistedWatermark {
                 generation: state.session_queue.advance_generation(session_key),
@@ -3504,6 +3544,7 @@ async fn process_chat_message(
                     session_key,
                     agent,
                     session_prompts_enabled,
+                    &mut transcript_mark,
                 );
                 *persisted_watermark =
                     note_own_transcript_write(&state.session_queue, session_key, agent);
@@ -3697,6 +3738,7 @@ async fn process_chat_message(
                     session_key,
                     agent,
                     session_prompts_enabled,
+                    &mut transcript_mark,
                 );
                 *persisted_watermark =
                     note_own_transcript_write(&state.session_queue, session_key, agent);
@@ -3792,6 +3834,39 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_turn_write_keeps_a_row_appended_after_its_start() {
+        use zeroclaw_infra::session_backend::{SessionBackend, TranscriptMark};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend =
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap();
+        let key = "kept";
+        let user = zeroclaw_providers::ChatMessage::user("asked");
+        SessionBackend::append(&backend, key, &user).unwrap();
+        let mut mark = Some(TranscriptMark::of(&[user.clone()]));
+        SessionBackend::append(
+            &backend,
+            key,
+            &zeroclaw_providers::ChatMessage::user("meanwhile"),
+        )
+        .unwrap();
+        let durable = [user, zeroclaw_providers::ChatMessage::assistant("answered")];
+
+        // The second write is made from the same history, as a later turn of
+        // a client that never saw the other writer's row.
+        for _ in 0..2 {
+            assert!(replace_conversation_state_unless_deleted(
+                &backend, key, &durable, false, false, &mut mark
+            ));
+        }
+
+        let stored: Vec<String> = SessionBackend::load(&backend, key)
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        assert_eq!(stored, ["asked", "answered", "meanwhile"]);
+    }
+
     #[test]
     fn session_prompt_load_failure_uses_span_attribution() {
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
@@ -9959,7 +10034,14 @@ data: {\"type\":\"message_stop\"}\n\n",
             zeroclaw_providers::ChatMessage::assistant("[interrupted by user]"),
         ];
 
-        replace_conversation_state_unless_deleted(&backend, "gw_deleted", &durable, false, false);
+        replace_conversation_state_unless_deleted(
+            &backend,
+            "gw_deleted",
+            &durable,
+            false,
+            false,
+            &mut None,
+        );
 
         assert!(
             backend.rewrite_calls.lock().unwrap().is_empty(),
@@ -10020,6 +10102,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             &authoritative,
             true,
             false,
+            &mut None,
         );
 
         let persisted = backend.messages.lock().unwrap().clone();
@@ -10090,6 +10173,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                 &durable,
                 false,
                 false,
+                &mut None
             ),
             "a failed durable replacement must be reported to the caller, not swallowed"
         );
@@ -10156,6 +10240,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             &messages,
             false,
             true,
+            &mut None
         ));
 
         let appended = backend.appended.lock().unwrap();
@@ -10210,7 +10295,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             .set_session_prompt(key, "task", secret)
             .expect("attachment");
         assert!(replace_conversation_state_unless_deleted(
-            &backend, key, &history, false, true,
+            &backend, key, &history, false, true, &mut None
         ));
         assert!(
             backend
@@ -10223,7 +10308,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         history.push(ChatMessage::user(ordinary));
         history.push(ChatMessage::assistant("next turn complete"));
         assert!(replace_conversation_state_unless_deleted(
-            &backend, key, &history, false, false,
+            &backend, key, &history, false, false, &mut None
         ));
         drop(backend);
 
@@ -10286,6 +10371,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             &messages,
             false,
             false,
+            &mut None
         ));
 
         let appended = backend.appended.lock().unwrap();

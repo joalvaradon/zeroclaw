@@ -253,18 +253,24 @@ impl SessionBackend for AppendsDuringReconcile {
         key: &str,
         decide: &mut zeroclaw_infra::session_backend::ConversationDecision<'_>,
     ) -> std::io::Result<()> {
-        let mut pending = None;
+        let (mut calls, mut pending) = (0, None);
         self.inner
             .reconcile_conversation_state(key, &mut |messages, flag| {
-                let writer = self.writer.clone();
-                let key = key.to_string();
-                let handle = std::thread::spawn(move || {
-                    writer
-                        .append(&key, &ChatMessage::user("appended meanwhile"))
-                        .unwrap();
-                });
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                pending = Some(handle);
+                // The second call is the one made under the backend's guard.
+                calls += 1;
+                if calls == 2 {
+                    let writer = self.writer.clone();
+                    let key = key.to_string();
+                    let (started, running) = std::sync::mpsc::channel();
+                    pending = Some(std::thread::spawn(move || {
+                        started.send(()).unwrap();
+                        writer
+                            .append(&key, &ChatMessage::user("appended meanwhile"))
+                            .unwrap();
+                    }));
+                    running.recv().unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
                 decide(messages, flag)
             })?;
         pending
@@ -340,4 +346,110 @@ fn hydration_keeps_a_concurrent_append_sqlite() {
         };
         assert_hydration_keeps_a_concurrent_append(open(), open(), rows);
     }
+}
+
+fn stored_texts(backend: &dyn SessionBackend, key: &str) -> Vec<String> {
+    backend.load(key).into_iter().map(|m| m.content).collect()
+}
+
+fn texts(messages: &[ChatMessage]) -> Vec<&str> {
+    messages.iter().map(|m| m.content.as_str()).collect()
+}
+
+/// A channel context over a real store, plus a second handle that writes to
+/// it the way `sessions_send` does.
+fn ctx_with_second_writer(
+    tmp: &std::path::Path,
+) -> (
+    Arc<ChannelRuntimeContext>,
+    Arc<SqliteSessionBackend>,
+    SqliteSessionBackend,
+) {
+    let backend = Arc::new(SqliteSessionBackend::new(tmp).unwrap());
+    let ctx = test_channel_ctx_with_backend_channel_and_provider(
+        Arc::clone(&backend) as Arc<dyn SessionBackend>,
+        Arc::new(RecordingChannel::default()),
+        Arc::new(RecordingProvider::default()) as Arc<dyn ModelProvider>,
+        50_000,
+    );
+    (ctx, backend, SqliteSessionBackend::new(tmp).unwrap())
+}
+
+/// `sent_during_turn` chooses whether the other writer's message lands after
+/// the turn's inbound message or before it.
+fn assert_trim_keeps_another_writers_message(sent_during_turn: bool) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (ctx, backend, other) = ctx_with_second_writer(tmp.path());
+    let key = "trim";
+    append_sender_turn(&ctx, key, ChatMessage::user("first question")).unwrap();
+    append_sender_turn(&ctx, key, ChatMessage::assistant("first answer")).unwrap();
+    let send = || {
+        other
+            .append(key, &ChatMessage::user("sent by another agent"))
+            .unwrap()
+    };
+    if !sent_during_turn {
+        send();
+    }
+    let known = append_sender_turn(&ctx, key, ChatMessage::user("second question")).unwrap();
+    if sent_during_turn {
+        send();
+    }
+
+    // The trim drops the first turn from what the loop saw.
+    let trimmed = known[2..].to_vec();
+    assert!(resync_sender_history_after_trim(
+        &ctx, key, &trimmed, false, &known, false
+    ));
+
+    let stored = stored_texts(backend.as_ref(), key);
+    assert!(
+        stored.iter().any(|text| text == "sent by another agent"),
+        "the trim dropped another writer's message: {stored:?}"
+    );
+    assert!(!stored.iter().any(|text| text == "first question"));
+    let cached = ctx
+        .conversation_histories
+        .lock()
+        .unwrap()
+        .peek(key)
+        .cloned()
+        .unwrap();
+    assert_eq!(texts(&cached), stored);
+}
+
+#[test]
+fn trim_keeps_a_message_sent_between_turns() {
+    assert_trim_keeps_another_writers_message(false);
+}
+
+#[test]
+fn trim_keeps_a_message_sent_during_the_turn() {
+    assert_trim_keeps_another_writers_message(true);
+}
+
+#[test]
+fn rollback_removes_the_orphan_turn_and_not_a_later_message() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (ctx, backend, other) = ctx_with_second_writer(tmp.path());
+    let key = "rollback";
+    append_sender_turn(&ctx, key, ChatMessage::user("failed question")).unwrap();
+    other
+        .append(key, &ChatMessage::user("sent by another agent"))
+        .unwrap();
+
+    assert!(rollback_orphan_user_turn(&ctx, key, "failed question"));
+
+    assert_eq!(
+        stored_texts(backend.as_ref(), key),
+        ["sent by another agent"]
+    );
+    let cached = ctx
+        .conversation_histories
+        .lock()
+        .unwrap()
+        .peek(key)
+        .cloned()
+        .unwrap();
+    assert_eq!(texts(&cached), ["sent by another agent"]);
 }

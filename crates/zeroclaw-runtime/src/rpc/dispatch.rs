@@ -6333,6 +6333,7 @@ impl RpcDispatcher {
                                 ));
                             }
                         };
+                        transcript_mark = Some(zeroclaw_infra::session_backend::TranscriptMark::of(&stored));
                         if !stored.is_empty() {
                             // Breadcrumb provenance is the backend's own
                             // canonical record alongside the transcript, never
@@ -6376,6 +6377,7 @@ impl RpcDispatcher {
                                             &durable,
                                             agent.history_has_trim_breadcrumb(),
                                             session_prompts_enabled,
+                                            &mut transcript_mark,
                                         ) {
                                             return Err(rpc_err(
                                                 INTERNAL_ERROR,
@@ -8724,6 +8726,7 @@ impl RpcDispatcher {
                     // state, rather than appending this turn's prompt/response
                     // delta on top of a transcript the agent's loop may have
                     // already trimmed underneath it.
+                    let mut mark = self.ctx.sessions.transcript_mark(sid).await;
                     let agent = agent.lock().await;
                     let durable = zeroclaw_providers::durable_chat_messages(agent.history());
                     replace_rpc_chat_conversation_state(
@@ -8733,7 +8736,10 @@ impl RpcDispatcher {
                         &durable,
                         agent.history_has_trim_breadcrumb(),
                         session_prompts_enabled,
+                        &mut mark,
                     );
+                    drop(agent);
+                    self.ctx.sessions.set_transcript_mark(sid, mark).await;
                 }
             }
         }
@@ -17180,6 +17186,7 @@ fn replace_rpc_chat_conversation_state(
     durable: &[zeroclaw_providers::ChatMessage],
     breadcrumb_present: bool,
     session_prompts_enabled: bool,
+    mark: &mut Option<zeroclaw_infra::session_backend::TranscriptMark>,
 ) -> bool {
     // RPC Chat is also a non-provider export boundary: its durable transcript
     // is exposed through session-history APIs and searchable SQLite storage.
@@ -17195,8 +17202,26 @@ fn replace_rpc_chat_conversation_state(
     // separate existence probe and the write would be silently undone by the
     // replace recreating the session row/files. When deletion already won
     // (`Ok(false)`) there is nothing left to persist, so skip quietly.
-    match backend.replace_conversation_state_if_exists(session_key, &export, breadcrumb_present) {
-        Ok(_) => true,
+    let written = match mark.as_ref() {
+        Some(mark) => backend
+            .replace_conversation_state_keeping_appends(
+                session_key,
+                mark,
+                &export,
+                breadcrumb_present,
+                true,
+            )
+            .map(|_| ()),
+        None => backend
+            .replace_conversation_state_if_exists(session_key, &export, breadcrumb_present)
+            .map(|_| ()),
+    };
+    // The next write of this view keeps what another writer appends after it.
+    if written.is_ok() && mark.is_some() {
+        *mark = Some(zeroclaw_infra::session_backend::TranscriptMark::of(&export));
+    }
+    match written {
+        Ok(()) => true,
         Err(e) => {
             ::zeroclaw_log::record!(
                 WARN,
@@ -17754,6 +17779,39 @@ mod tests {
     /// `config/set` refuses a placeholder only for a secret: a prop whose
     /// field info marks it secret or derived from a secret, or whose path
     /// names a secret. A real value always goes through.
+    #[test]
+    fn an_rpc_write_keeps_a_row_appended_after_its_start() {
+        use zeroclaw_infra::session_backend::{SessionBackend, TranscriptMark};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend =
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap();
+        let key = "kept";
+        let user = zeroclaw_providers::ChatMessage::user("asked");
+        SessionBackend::append(&backend, key, &user).unwrap();
+        let mut mark = Some(TranscriptMark::of(&[user.clone()]));
+        SessionBackend::append(
+            &backend,
+            key,
+            &zeroclaw_providers::ChatMessage::user("meanwhile"),
+        )
+        .unwrap();
+        let durable = [user, zeroclaw_providers::ChatMessage::assistant("answered")];
+
+        // The second write is made from the same history, as a later turn of
+        // a client that never saw the other writer's row.
+        for _ in 0..2 {
+            assert!(replace_rpc_chat_conversation_state(
+                &backend, "sess", key, &durable, false, false, &mut mark
+            ));
+        }
+
+        let stored: Vec<String> = SessionBackend::load(&backend, key)
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        assert_eq!(stored, ["asked", "answered", "meanwhile"]);
+    }
+
     #[test]
     fn refuses_secret_placeholder_only_for_a_secret() {
         use super::secret_write_refusal;
@@ -18627,6 +18685,7 @@ mod tests {
             &durable,
             false,
             false,
+            &mut None,
         );
     }
 
@@ -18696,6 +18755,7 @@ mod tests {
             &history,
             false,
             true,
+            &mut None
         ));
         assert!(
             backend
@@ -18714,6 +18774,7 @@ mod tests {
             &history,
             false,
             false,
+            &mut None
         ));
         drop(backend);
 
@@ -18777,6 +18838,7 @@ mod tests {
             &durable,
             false,
             false,
+            &mut None
         ));
 
         let rewritten = backend.rewritten.lock().unwrap();
@@ -18834,6 +18896,7 @@ mod tests {
             &durable,
             false,
             false,
+            &mut None,
         );
 
         assert_eq!(
@@ -62183,6 +62246,7 @@ mod tests {
                 &history[..3],
                 false,
                 true,
+                &mut None
             ));
             disconnect(&ctx, &mut client).await;
             let later = Instant::now() + TIMEOUT;
@@ -62194,6 +62258,7 @@ mod tests {
                 &history,
                 false,
                 true,
+                &mut None
             ));
             assert!(
                 stored_contents(&backend, &key)

@@ -300,6 +300,41 @@ pub enum StaleSettlement {
     Unsupported,
 }
 
+/// What a writer saw in a session's transcript when it built the one it will
+/// write back.
+#[derive(Debug, Clone, Default)]
+pub struct TranscriptMark {
+    len: usize,
+    last: Option<ChatMessage>,
+}
+
+impl TranscriptMark {
+    /// Mark the end of `rows`.
+    pub fn of(rows: &[ChatMessage]) -> Self {
+        Self {
+            len: rows.len(),
+            last: rows.last().cloned(),
+        }
+    }
+
+    /// The rows of `rows` that follow the marked end. A transcript that was
+    /// empty when marked yields all of them. When the marked row is no longer
+    /// there (the session was reset or rewritten) nothing is reported, since
+    /// old rows cannot be told from new ones.
+    pub fn appended_since<'a>(&self, rows: &'a [ChatMessage]) -> &'a [ChatMessage] {
+        let Some(last) = self.last.as_ref() else {
+            return rows;
+        };
+        let same = |row: &ChatMessage| row.role == last.role && row.content == last.content;
+        let start = if rows.get(self.len - 1).is_some_and(same) {
+            self.len
+        } else {
+            rows.iter().rposition(same).map_or(rows.len(), |at| at + 1)
+        };
+        &rows[start..]
+    }
+}
+
 /// What [`SessionBackend::reconcile_conversation_state`] should write, decided
 /// from a transcript and breadcrumb flag read under the same guard.
 #[derive(Debug)]
@@ -1006,11 +1041,54 @@ pub trait SessionBackend: Send + Sync {
         Ok(true)
     }
 
+    /// Replace the transcript and breadcrumb flag with `messages`, keeping
+    /// whatever was appended to the session after `mark` was taken, as one
+    /// step. Returns the rows it kept, in the order they were stored after
+    /// `messages`, or `None` when `only_if_exists` is set and the session is
+    /// gone.
+    ///
+    /// A writer that rebuilds a transcript from its own memory must use this:
+    /// a plain replacement drops rows another writer appended meanwhile.
+    ///
+    /// The default implementation is a sequence of separate calls and is NOT
+    /// atomic. Both built-in backends override it; the JSONL one excludes
+    /// writers in this process only.
+    fn replace_conversation_state_keeping_appends(
+        &self,
+        session_key: &str,
+        mark: &TranscriptMark,
+        messages: &[ChatMessage],
+        breadcrumb_present: bool,
+        only_if_exists: bool,
+    ) -> std::io::Result<Option<Vec<ChatMessage>>> {
+        let stored = self.try_load(session_key)?;
+        let kept = mark.appended_since(&stored).to_vec();
+        let mut merged = messages.to_vec();
+        merged.extend_from_slice(&kept);
+        if only_if_exists {
+            if !self.replace_conversation_state_if_exists(
+                session_key,
+                &merged,
+                breadcrumb_present,
+            )? {
+                return Ok(None);
+            }
+        } else {
+            self.replace_conversation_state(session_key, &merged, breadcrumb_present)?;
+        }
+        Ok(Some(kept))
+    }
+
     /// Read a session's transcript and breadcrumb flag, let `decide` choose
-    /// the correction, and write it, as one step: no other write to the
-    /// session lands in between. `decide` is not called for an empty or
-    /// missing transcript, so nothing is created for it. It runs while the
-    /// backend's guard is held and must not reenter storage.
+    /// the correction, and write it. A write is made from a decision taken on
+    /// the state it replaces: no other write to the session lands between
+    /// that read and the write. `decide` is not called for an empty or missing
+    /// transcript, so nothing is created for it. It may be called twice (a
+    /// first look that takes no write lock, then the guarded one), runs with
+    /// the backend's guard possibly held and must not reenter storage.
+    ///
+    /// The JSONL backend excludes writers in this process only, and its
+    /// closing row and flag are two file writes, not one.
     ///
     /// The default implementation is a sequence of separate calls and is NOT
     /// atomic: a write between the read and the replacement is lost. Both
@@ -1277,6 +1355,26 @@ pub struct SessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mark_tells_later_rows_from_the_ones_it_saw() {
+        let rows = |texts: &[&str]| -> Vec<ChatMessage> {
+            texts.iter().map(|text| ChatMessage::user(*text)).collect()
+        };
+        let after = |mark: &TranscriptMark, now: &[&str]| -> Vec<String> {
+            mark.appended_since(&rows(now))
+                .iter()
+                .map(|row| row.content.clone())
+                .collect()
+        };
+        let mark = TranscriptMark::of(&rows(&["a", "b"]));
+
+        assert_eq!(after(&mark, &["a", "b", "c"]), ["c"]);
+        // Rows dropped from the front move the marked row but not its identity.
+        assert_eq!(after(&mark, &["b", "c"]), ["c"]);
+        assert!(after(&mark, &["x", "y"]).is_empty());
+        assert_eq!(after(&TranscriptMark::default(), &["a"]), ["a"]);
+    }
 
     /// The default exchange append is best effort: when a message fails
     /// after earlier ones were written, those are taken back, so the store

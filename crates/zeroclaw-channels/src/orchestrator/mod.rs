@@ -96,6 +96,7 @@ pub use crate::telegram::TelegramChannel;
 pub use crate::whatsapp_web::WhatsAppWebChannel;
 pub use zeroclaw_infra::debounce::MessageDebouncer;
 pub use zeroclaw_infra::session_backend::SessionBackend;
+use zeroclaw_infra::session_backend::{ConversationReconciliation, TranscriptMark};
 pub use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
 pub use zeroclaw_infra::stall_watchdog::StallWatchdog;
 
@@ -818,7 +819,7 @@ struct ChannelRuntimeContext {
     /// Per-conversation-history-key locks that serialize persistence mutations
     /// (append / remove_last / delete_session) for the same sender without
     /// serializing the full message-processing loop.
-    persist_locks: Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>>,
+    persist_locks: Arc<std::sync::Mutex<HashMap<String, Arc<PersistSlot>>>>,
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
@@ -858,11 +859,66 @@ fn channel_turn_approval(
 /// Acquire the per-conversation-history-key persistence lock so that
 /// append/remove_last/delete_session operations for the same sender are
 /// serialized without blocking the full message-processing loop
-fn acquire_persist_lock(ctx: &ChannelRuntimeContext, key: &str) -> Arc<std::sync::Mutex<()>> {
+fn acquire_persist_lock(ctx: &ChannelRuntimeContext, key: &str) -> Arc<PersistSlot> {
     let mut map = ctx.persist_locks.lock().unwrap_or_else(|e| e.into_inner());
     map.entry(key.to_string())
-        .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
+        .or_insert_with(Arc::default)
         .clone()
+}
+
+/// One sender's persistence lock, and how far into the stored transcript the
+/// cached one reaches.
+#[derive(Default)]
+struct PersistSlot {
+    turn: std::sync::Mutex<()>,
+    mark: std::sync::Mutex<Option<TranscriptMark>>,
+}
+
+impl PersistSlot {
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, ()>> {
+        self.turn.lock()
+    }
+
+    fn mark(&self) -> Option<TranscriptMark> {
+        self.mark.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set_mark(&self, mark: Option<TranscriptMark>) {
+        *self.mark.lock().unwrap_or_else(|e| e.into_inner()) = mark;
+    }
+}
+
+/// Return the rows another writer (`sessions_send`) appended to the stored
+/// transcript since the cache last matched it, and mark its new end. `own`
+/// are rows this caller just wrote itself. The caller holds the persist lock
+/// and adds the returned rows to the cache ahead of `own`.
+fn absorb_external_appends(
+    ctx: &ChannelRuntimeContext,
+    sender_key: &str,
+    own: &[ChatMessage],
+) -> Vec<ChatMessage> {
+    let Some(ref store) = ctx.session_store else {
+        return Vec::new();
+    };
+    let slot = acquire_persist_lock(ctx, sender_key);
+    let Ok(stored) = store.try_load(sender_key) else {
+        slot.set_mark(None);
+        return Vec::new();
+    };
+    let mut external = slot
+        .mark()
+        .map(|mark| mark.appended_since(&stored).to_vec())
+        .unwrap_or_default();
+    for written in own.iter().rev() {
+        if let Some(at) = external
+            .iter()
+            .rposition(|row| row.role == written.role && row.content == written.content)
+        {
+            external.remove(at);
+        }
+    }
+    slot.set_mark(Some(TranscriptMark::of(&stored)));
+    external
 }
 
 #[cfg(feature = "channel-telegram")]
@@ -3911,6 +3967,7 @@ pub(crate) fn voice_override_from_sender_verdict(verdict: Option<bool>) -> (Opti
 }
 
 fn clear_sender_history(ctx: &ChannelRuntimeContext, sender_key: &str) {
+    acquire_persist_lock(ctx, sender_key).set_mark(None);
     ctx.conversation_histories
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4430,6 +4487,8 @@ fn hydrate_sender_history_if_missing(ctx: &ChannelRuntimeContext, sender_key: &s
         if missing && let Some(ref store) = ctx.session_store {
             match hydrate_session_transcript(store.as_ref(), sender_key) {
                 Ok(Some(hydrated)) => {
+                    acquire_persist_lock(ctx, sender_key)
+                        .set_mark(Some(TranscriptMark::of(&hydrated.messages)));
                     ctx.history_crumb_flags
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -4441,10 +4500,11 @@ fn hydrate_sender_history_if_missing(ctx: &ChannelRuntimeContext, sender_key: &s
                 }
                 Ok(None) => {
                     // No durable transcript: fall through and seed empty below.
+                    acquire_persist_lock(ctx, sender_key).set_mark(Some(TranscriptMark::default()));
                 }
                 Err(_) => {
                     // Reconciliation failed, but a durable transcript exists
-                    // (hydration only fails after loading a non-empty one).
+                    // unless the store could not be opened for the attempt.
                     // Install a verified durable fallback — a fresh load
                     // plus provenance resolution — instead of seeding an
                     // empty cache: the provider must not lose its context
@@ -4466,6 +4526,8 @@ fn hydrate_sender_history_if_missing(ctx: &ChannelRuntimeContext, sender_key: &s
                                 &fallback,
                             ) {
                                 Ok(flag) => {
+                                    acquire_persist_lock(ctx, sender_key)
+                                        .set_mark(Some(TranscriptMark::of(&fallback)));
                                     ctx.history_crumb_flags
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
@@ -4610,12 +4672,14 @@ fn append_sender_turn_admitted(
         }
     }
 
+    let external = absorb_external_appends(ctx, sender_key, std::slice::from_ref(&turn));
     let max_history = channel_history_cap(ctx);
     let mut histories = ctx
         .conversation_histories
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let turns = histories.get_or_insert_mut(sender_key.to_string(), Vec::new);
+    turns.extend(external);
     turns.push(turn);
     let marker_in_cache = evict_cached_turns_to_cap(turns, max_history, crumb_present);
     let cached = turns.clone();
@@ -4819,6 +4883,7 @@ fn append_bound_exchange(
     };
 
     if kept > 0 {
+        let external = absorb_external_appends(ctx, sender_key, &messages[..kept]);
         let max_history = channel_history_cap(ctx);
         let marker_in_cache = {
             let mut histories = ctx
@@ -4826,6 +4891,7 @@ fn append_bound_exchange(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let turns = histories.get_or_insert_mut(sender_key.to_string(), Vec::new);
+            turns.extend(external);
             turns.extend(messages[..kept].iter().cloned());
             evict_cached_turns_to_cap(turns, max_history, crumb_present)
         };
@@ -5124,10 +5190,11 @@ fn resync_sender_history_after_trim(
             published_turns.extend_from_slice(turns_appended_after(known_prefix, live));
         }
     }
-    let published_turns = zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
-        &published_turns,
-        ctx.prompt_config.channels.session_prompts_enabled,
-    );
+    let mut published_turns =
+        zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+            &published_turns,
+            ctx.prompt_config.channels.session_prompts_enabled,
+        );
 
     if let Some(ref store) = ctx.session_store {
         // One call, not two independent best-effort writes: if the transcript
@@ -5140,9 +5207,27 @@ fn resync_sender_history_after_trim(
         // mean the transcript half landed and the breadcrumb half did not
         // (or vice versa), so on error we reload the backend's actual
         // current state below instead of assuming nothing changed.
-        if let Err(e) =
-            store.replace_conversation_state(sender_key, &published_turns, breadcrumb_present)
-        {
+        // Rows appended to the store since the cache last matched it are
+        // not in `published_turns`; replacing without them would drop them.
+        let written = match persist_lock.mark() {
+            Some(mark) => store
+                .replace_conversation_state_keeping_appends(
+                    sender_key,
+                    &mark,
+                    &published_turns,
+                    breadcrumb_present,
+                    false,
+                )
+                .map(Option::unwrap_or_default),
+            None => store
+                .replace_conversation_state(sender_key, &published_turns, breadcrumb_present)
+                .map(|()| Vec::new()),
+        };
+        if let Ok(ref external) = written {
+            published_turns.extend_from_slice(external);
+            persist_lock.set_mark(Some(TranscriptMark::of(&published_turns)));
+        }
+        if let Err(e) = written {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -5153,6 +5238,7 @@ fn resync_sender_history_after_trim(
             match store.get_session_trim_breadcrumb(sender_key) {
                 Ok(reloaded_breadcrumb) => {
                     let reloaded_turns = store.load(sender_key);
+                    persist_lock.set_mark(Some(TranscriptMark::of(&reloaded_turns)));
                     let reloaded_breadcrumb =
                         reloaded_breadcrumb.unwrap_or(crumb_present_before_loop);
                     let mut histories = ctx
@@ -5449,19 +5535,63 @@ fn rollback_orphan_user_turn(
     if turns.is_empty() {
         histories.pop(sender_key);
     }
+    drop(histories);
 
-    // Also remove the orphan turn from the persisted JSONL session store so
-    // it doesn't resurface after a daemon restart
-    if let Some(ref store) = ctx.session_store
-        && let Err(e) = store.remove_last(sender_key)
-    {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-            "Failed to rollback session store entry"
-        );
+    // Also remove the orphan turn from the persisted session store so it
+    // doesn't resurface after a daemon restart. It is found by content: a row
+    // another writer appended after it must survive.
+    if let Some(ref store) = ctx.session_store {
+        let mark = persist_lock.mark();
+        let mut external = Vec::new();
+        let mut new_end = None;
+        let removed = store.reconcile_conversation_state(sender_key, &mut |mut rows, crumb| {
+            external.clear();
+            new_end = None;
+            let Some(at) = rows
+                .iter()
+                .rposition(|row| row.role == "user" && row.content == expected_content)
+            else {
+                return ConversationReconciliation::Unchanged;
+            };
+            if let Some(ref mark) = mark {
+                external = mark.appended_since(&rows).to_vec();
+                if let Some(own) = external
+                    .iter()
+                    .rposition(|row| row.role == "user" && row.content == expected_content)
+                {
+                    external.remove(own);
+                }
+            }
+            let breadcrumb_present =
+                crumb.unwrap_or_else(|| rows.first().is_some_and(is_breadcrumb_row));
+            rows.remove(at);
+            new_end = Some(TranscriptMark::of(&rows));
+            ConversationReconciliation::Replace {
+                messages: rows,
+                breadcrumb_present,
+            }
+        });
+        match removed {
+            Ok(()) => {
+                persist_lock.set_mark(new_end);
+                if !external.is_empty() {
+                    ctx.conversation_histories
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert_mut(sender_key.to_string(), Vec::new)
+                        .extend(external);
+                }
+            }
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                    "Failed to rollback session store entry"
+                );
+            }
+        }
     }
 
     true
@@ -19320,9 +19450,10 @@ struct HydratedSession {
     orphan_closed: bool,
 }
 
-/// Marker for a [`hydrate_session_transcript`] attempt that loaded a durable
-/// transcript but could not reconcile it with the store (cap truncation or
-/// flag correction failed to persist). Distinct from `Ok(None)`, which means
+/// Marker for a [`hydrate_session_transcript`] attempt that could not
+/// reconcile the durable transcript with the store: it could not be read, the
+/// store refused the write lock, or a cap, closure or flag correction failed
+/// to persist. Distinct from `Ok(None)`, which means
 /// there is no durable transcript at all: callers must not treat a failed
 /// reconciliation like an empty session, or the next inbound turn would seed
 /// an empty cache over an existing transcript — and, once the cache exists,
@@ -19345,7 +19476,7 @@ struct HydrationFailed;
 /// Legacy sessions that never recorded a flag (`None`) infer once from
 /// text, matching the per-turn cold-cache fallback in the message path.
 /// Returns `Ok(None)` for an empty/missing session and
-/// `Err(HydrationFailed)` when a transcript was loaded but its
+/// `Err(HydrationFailed)` when the transcript could not be read or its
 /// reconciliation write failed — callers must keep those distinct (see
 /// [`HydrationFailed`]). A trailing orphan turn's durable closure append is
 /// part of that reconciliation: publishing a closure that storage never
@@ -19387,15 +19518,12 @@ fn hydrate_session_transcript(
 }
 
 /// The corrections hydration applies to one loaded transcript, and what to
-/// persist for them. Pure: it runs under the backend's guard.
+/// persist for them. It may run under the backend's guard, so it must not
+/// touch storage.
 fn reconcile_hydrated_transcript(
     mut msgs: Vec<ChatMessage>,
     durable_crumb: Option<bool>,
-) -> (
-    HydratedSession,
-    zeroclaw_infra::session_backend::ConversationReconciliation,
-) {
-    use zeroclaw_infra::session_backend::ConversationReconciliation;
+) -> (HydratedSession, ConversationReconciliation) {
     // Text check made BEFORE the cap below can remove the leading message:
     // whether the loaded transcript's leading message is the synthetic marker.
     // Only the legacy (`None`) inference below uses it; a recorded flag is
@@ -20345,6 +20473,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                 continue;
             };
             let mut msgs = hydrated_session.messages;
+            acquire_persist_lock(&target_ctx, &m.key).set_mark(Some(TranscriptMark::of(&msgs)));
             if hydrated_session.orphan_closed {
                 orphans_closed += 1;
             }

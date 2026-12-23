@@ -644,8 +644,23 @@ fn load_webhook_history(
     backend: Option<&dyn zeroclaw_infra::session_backend::SessionBackend>,
     history_key: &str,
 ) -> Result<Vec<zeroclaw_providers::ChatMessage>, std::io::Error> {
+    load_marked_webhook_history(backend, history_key).map(|(history, _)| history)
+}
+
+/// [`load_webhook_history`], with the mark of the stored rows it was built
+/// from.
+fn load_marked_webhook_history(
+    backend: Option<&dyn zeroclaw_infra::session_backend::SessionBackend>,
+    history_key: &str,
+) -> Result<
+    (
+        Vec<zeroclaw_providers::ChatMessage>,
+        zeroclaw_infra::session_backend::TranscriptMark,
+    ),
+    std::io::Error,
+> {
     let Some(backend) = backend else {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     };
     let mut messages = match backend.try_load(history_key) {
         Ok(messages) => messages,
@@ -663,6 +678,8 @@ fn load_webhook_history(
             return Err(error);
         }
     };
+
+    let mark = zeroclaw_infra::session_backend::TranscriptMark::of(&messages);
 
     // The durable provenance flag is authoritative; infer from text only when
     // the backend records none (a legacy transcript written before the flag
@@ -710,7 +727,7 @@ fn load_webhook_history(
     }
 
     trim_webhook_transcript(&mut messages);
-    Ok(messages)
+    Ok((messages, mark))
 }
 
 /// Persist a completed turn (inbound user message + the agent's reply) as the
@@ -724,6 +741,7 @@ fn persist_webhook_turn(
     prior_history: &[zeroclaw_providers::ChatMessage],
     user: &str,
     assistant: &str,
+    mark: Option<&zeroclaw_infra::session_backend::TranscriptMark>,
 ) {
     let Some(backend) = backend else {
         return;
@@ -738,8 +756,19 @@ fn persist_webhook_turn(
     // always agrees with the transcript content written alongside it.
     let crumb_present = transcript.first().is_some_and(is_trim_breadcrumb);
 
-    if let Err(error) = backend.replace_conversation_state(history_key, &transcript, crumb_present)
-    {
+    let written = match mark {
+        Some(mark) => backend
+            .replace_conversation_state_keeping_appends(
+                history_key,
+                mark,
+                &transcript,
+                crumb_present,
+                false,
+            )
+            .map(|_| ()),
+        None => backend.replace_conversation_state(history_key, &transcript, crumb_present),
+    };
+    if let Err(error) = written {
         ::zeroclaw_log::record!(
             ERROR,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -788,7 +817,8 @@ async fn persist_webhook_turn_serialized(
             return;
         }
     };
-    let latest = match load_webhook_history(state.session_backend.as_deref(), history_key) {
+    let loaded = load_marked_webhook_history(state.session_backend.as_deref(), history_key);
+    let (latest, mark) = match loaded {
         Ok(loaded) => loaded,
         // load already logged; fail closed rather than overwrite unseen state
         Err(_) => return,
@@ -799,6 +829,7 @@ async fn persist_webhook_turn_serialized(
         &latest,
         user,
         assistant,
+        Some(&mark),
     );
 }
 
@@ -962,6 +993,34 @@ mod tests {
     }
 
     #[test]
+    fn a_webhook_write_keeps_a_row_appended_after_its_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend: std::sync::Arc<dyn zeroclaw_infra::session_backend::SessionBackend> =
+            std::sync::Arc::new(
+                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+            );
+        let key = "webhook_kept";
+        persist_webhook_turn(Some(backend.as_ref()), key, &[], "first", "one", None);
+        let (history, mark) =
+            load_marked_webhook_history(Some(backend.as_ref()), key).expect("load history");
+        backend
+            .append(key, &zeroclaw_providers::ChatMessage::user("meanwhile"))
+            .unwrap();
+
+        persist_webhook_turn(
+            Some(backend.as_ref()),
+            key,
+            &history,
+            "second",
+            "two",
+            Some(&mark),
+        );
+
+        let stored: Vec<String> = backend.load(key).into_iter().map(|m| m.content).collect();
+        assert_eq!(stored, ["first", "one", "second", "two", "meanwhile"]);
+    }
+
+    #[test]
     #[cfg(feature = "channel-linq")]
     fn missing_credential_refuses_before_running_the_verifier() {
         let verifier_ran = Cell::new(false);
@@ -1106,6 +1165,7 @@ mod tests {
             &[],
             "List SOPs",
             "Only one SOP: update-triage",
+            None,
         );
 
         // Second turn reloads the first and appends its own exchange.
@@ -1122,6 +1182,7 @@ mod tests {
             &prior,
             "Can you run it",
             "Running update-triage",
+            None,
         );
 
         let loaded =
@@ -1157,6 +1218,7 @@ mod tests {
                 &prior,
                 &format!("turn {i}"),
                 &format!("reply {i}"),
+                None,
             );
         }
 
