@@ -9949,6 +9949,42 @@ data: {\"type\":\"message_stop\"}\n\n",
     }
 
     #[test]
+    fn master_repro_websocket_drops_an_appended_row() {
+        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_providers::ChatMessage;
+
+        let temp = tempfile::tempdir().expect("isolated session storage");
+        let backend = zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(temp.path())
+            .expect("SQLite backend");
+        let mut agent = zeroclaw_runtime::agent::Agent::builder()
+            .agent_alias("web".into())
+            .model_provider(Box::new(
+                zeroclaw_providers::ollama::OllamaModelProvider::builder("installed").build(),
+            ))
+            .model_provider_name("ollama.installed".into())
+            .model_name("fixture-local".into())
+            .tools(zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]))
+            .exclude_memory(true)
+            .observer(Arc::new(zeroclaw_runtime::observability::NoopObserver))
+            .tool_dispatcher(Box::new(
+                zeroclaw_runtime::agent::dispatcher::NativeToolDispatcher,
+            ))
+            .build()
+            .expect("fixture agent");
+        let key = "gw_kept";
+        backend.append(key, &ChatMessage::user("asked")).unwrap();
+        backend
+            .append(key, &ChatMessage::assistant("answered"))
+            .unwrap();
+        agent.seed_history_with_event(&backend.load(key));
+        // Another writer, while the turn runs.
+        backend.append(key, &ChatMessage::user("sent")).unwrap();
+        assert!(persist_agent_conversation_state(&backend, key, &agent, false));
+        let stored: Vec<String> = backend.load(key).into_iter().map(|m| m.content).collect();
+        assert!(stored.iter().any(|c| c == "sent"), "{stored:?}");
+    }
+
+    #[test]
     fn replace_conversation_state_skips_deleted_session() {
         let backend = DeletedSessionBackend {
             append_calls: std::sync::Mutex::new(Vec::new()),

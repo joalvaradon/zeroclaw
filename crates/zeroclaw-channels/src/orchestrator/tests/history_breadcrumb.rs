@@ -227,3 +227,125 @@ fn cache_cap_eviction_keeps_the_breadcrumb_in_front() {
     assert_eq!(without_flag[4].content, "a5");
     assert_ne!(without_flag[0].content, crumb.content);
 }
+
+/// Appends one row to the store while the model is answering, the way
+/// `sessions_send` does, on the first request only.
+struct SendsDuringTheCall {
+    inner: RecordingProvider,
+    backend: Arc<SqliteSessionBackend>,
+    key: String,
+    pending: std::sync::Mutex<Option<&'static str>>,
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for SendsDuringTheCall {
+    async fn chat_with_system(
+        &self,
+        system_prompt: Option<&str>,
+        message: &str,
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        self.inner
+            .chat_with_system(system_prompt, message, model, temperature)
+            .await
+    }
+
+    async fn chat_with_history(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        if let Some(sent) = self.pending.lock().unwrap().take() {
+            self.backend
+                .append(&self.key, &ChatMessage::user(sent))
+                .unwrap();
+        }
+        self.inner
+            .chat_with_history(messages, model, temperature)
+            .await
+    }
+}
+
+impl ::zeroclaw_api::attribution::Attributable for SendsDuringTheCall {
+    fn role(&self) -> ::zeroclaw_api::attribution::Role {
+        self.inner.role()
+    }
+    fn alias(&self) -> &str {
+        "SendsDuringTheCall"
+    }
+}
+
+/// A turn that trims rewrites the transcript from the cache; a row sent while
+/// the model was answering is not in the cache and must survive, and the next
+/// turn must see it.
+#[test]
+fn a_row_sent_during_a_trimming_turn_is_kept_and_seen_next_turn() {
+    run_channel_dispatch_test(|| async {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        let key = conversation_history_key(&user_message("m0", ""));
+        for row in [
+            ChatMessage::user(format!("OLD question. {}", "padding ".repeat(4000))),
+            ChatMessage::assistant("old answer"),
+            ChatMessage::user("RECENT question"),
+            ChatMessage::assistant("recent answer"),
+        ] {
+            backend.append(&key, &row).unwrap();
+        }
+        let provider = Arc::new(SendsDuringTheCall {
+            inner: RecordingProvider::default(),
+            backend: Arc::clone(&backend),
+            key: key.clone(),
+            pending: std::sync::Mutex::new(Some("SENT during the turn")),
+        });
+        let ctx = test_channel_ctx_with_backend_channel_and_provider(
+            Arc::clone(&backend) as Arc<dyn SessionBackend>,
+            Arc::new(RecordingChannel::default()),
+            Arc::clone(&provider) as Arc<dyn ModelProvider>,
+            5000,
+        );
+
+        process_channel_message(
+            Arc::clone(&ctx),
+            user_message("m1", "first follow-up"),
+            CancellationToken::new(),
+        )
+        .await;
+        let after_first = backend.load(&key);
+        process_channel_message(
+            ctx,
+            user_message("m2", "second follow-up"),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let count = |rows: &[ChatMessage], needle: &str| {
+            rows.iter()
+                .filter(|row| row.content.contains(needle))
+                .count()
+        };
+        assert_eq!(count(&after_first, "OLD question"), 0, "{after_first:?}");
+        assert_eq!(count(&after_first, "SENT during"), 1, "{after_first:?}");
+        assert_eq!(count(&after_first, "Answer: ok"), 1, "{after_first:?}");
+        let second_request = provider
+            .inner
+            .requests
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("the second turn reaches the model");
+        assert_eq!(
+            count(&second_request, "SENT during"),
+            1,
+            "{second_request:?}"
+        );
+        let stored = backend.load(&key);
+        assert_eq!(count(&stored, "SENT during"), 1, "{stored:?}");
+        assert_eq!(count(&stored, "first follow-up"), 1, "{stored:?}");
+        assert_eq!(count(&stored, "second follow-up"), 1, "{stored:?}");
+    });
+}
+
