@@ -861,9 +861,7 @@ fn channel_turn_approval(
 /// serialized without blocking the full message-processing loop
 fn acquire_persist_lock(ctx: &ChannelRuntimeContext, key: &str) -> Arc<PersistSlot> {
     let mut map = ctx.persist_locks.lock().unwrap_or_else(|e| e.into_inner());
-    map.entry(key.to_string())
-        .or_insert_with(Arc::default)
-        .clone()
+    map.entry(key.to_string()).or_default().clone()
 }
 
 /// One sender's persistence lock, and how far into the stored transcript the
@@ -4883,7 +4881,13 @@ fn append_bound_exchange(
     };
 
     if kept > 0 {
-        let external = absorb_external_appends(ctx, sender_key, &messages[..kept]);
+        // With no mark there is nothing to compare with, and an atomic
+        // store's exchange needs no read at all.
+        let external = if acquire_persist_lock(ctx, sender_key).mark().is_some() {
+            absorb_external_appends(ctx, sender_key, &messages[..kept])
+        } else {
+            Vec::new()
+        };
         let max_history = channel_history_cap(ctx);
         let marker_in_cache = {
             let mut histories = ctx
@@ -20473,7 +20477,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                 continue;
             };
             let mut msgs = hydrated_session.messages;
-            acquire_persist_lock(&target_ctx, &m.key).set_mark(Some(TranscriptMark::of(&msgs)));
+            acquire_persist_lock(target_ctx, &m.key).set_mark(Some(TranscriptMark::of(&msgs)));
             if hydrated_session.orphan_closed {
                 orphans_closed += 1;
             }

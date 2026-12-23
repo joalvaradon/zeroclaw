@@ -17795,7 +17795,7 @@ mod tests {
         let key = "kept";
         let user = zeroclaw_providers::ChatMessage::user("asked");
         SessionBackend::append(&backend, key, &user).unwrap();
-        let mut mark = Some(TranscriptMark::of(&[user.clone()]));
+        let mut mark = Some(TranscriptMark::of(std::slice::from_ref(&user)));
         SessionBackend::append(
             &backend,
             key,
