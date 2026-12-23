@@ -4659,7 +4659,11 @@ fn hydrate_sender_history_if_missing(ctx: &ChannelRuntimeContext, sender_key: &s
                                 }
                             }
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            // Nothing to fall back on, and nothing read that
+                            // a later rewrite could rest on.
+                            acquire_persist_lock(ctx, sender_key).set_seen(Seen::Lost);
+                        }
                         Err(e) => {
                             ::zeroclaw_log::record!(
                                 WARN,
@@ -5282,6 +5286,10 @@ fn turns_appended_after<'a>(
 /// provenance is not the same as a confirmed absence, and publishing a
 /// guess in its place could make a later trim treat a synthetic marker as
 /// a real turn or vice versa.
+/// With a tracked cache (`seen` from the turn's inbound message) rows stored
+/// past it are kept, and `true` also covers a write withheld because the
+/// viewed rows are gone: storage and cache are then left for the next inbound
+/// message to reload.
 fn resync_sender_history_after_trim(
     ctx: &ChannelRuntimeContext,
     sender_key: &str,
@@ -5670,6 +5678,10 @@ fn rollback_orphan_user_turn(
     // doesn't resurface after a daemon restart. It is found by content, not
     // taken off the end: a row another writer appended after it must survive.
     if let Some(ref store) = ctx.session_store {
+        let was_current = matches!(persist_lock.seen(), Seen::At(cursor)
+            if matches!(store.advance_cursor(sender_key, &cursor, 0), Ok(Some(_))));
+        // Rows left, when the orphan was the last one.
+        let mut left_after_tail = None;
         let removed = store.reconcile_conversation_state(sender_key, &mut |mut rows, crumb| {
             let Some(at) = rows
                 .iter()
@@ -5680,13 +5692,22 @@ fn rollback_orphan_user_turn(
             let breadcrumb_present =
                 crumb.unwrap_or_else(|| rows.first().is_some_and(is_breadcrumb_row));
             rows.remove(at);
+            left_after_tail = (at == rows.len()).then_some(at);
             ConversationReconciliation::Replace {
                 messages: rows,
                 breadcrumb_present,
             }
         });
-        // The next inbound message reads back what is stored now.
-        persist_lock.set_seen(Seen::Lost);
+        // Keeping the cache keeps its in-memory compaction. That holds only
+        // if it was current and nothing but the orphan left the store;
+        // otherwise the next inbound message reads it back.
+        let seen = match store.read_conversation(sender_key) {
+            Ok(view) if was_current && left_after_tail == Some(view.messages.len()) => {
+                Seen::At(view.cursor)
+            }
+            _ => Seen::Lost,
+        };
+        persist_lock.set_seen(seen);
         if let Err(e) = removed {
             ::zeroclaw_log::record!(
                 WARN,

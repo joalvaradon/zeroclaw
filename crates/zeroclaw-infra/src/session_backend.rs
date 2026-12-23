@@ -307,10 +307,17 @@ pub struct TranscriptCursor(pub(crate) CursorKind);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CursorKind {
-    /// SQLite: id of the last row seen, `0` for an empty transcript.
-    Row(i64),
-    /// JSONL: length and hash of the bytes seen.
-    Prefix { bytes: usize, hash: u64 },
+    /// SQLite: id of the last row seen, `0` for an empty transcript. Ids are
+    /// never reused, so only an empty view needs `stamp`: the session it was
+    /// taken from, `None` if there was none yet.
+    Row { id: i64, stamp: Option<u64> },
+    /// JSONL: length and hash of the bytes seen, and the resets and deletions
+    /// of the file by then, which an empty prefix cannot show.
+    Prefix {
+        bytes: usize,
+        hash: u64,
+        resets: u64,
+    },
     /// Default implementation: number of rows seen.
     Count(usize),
 }

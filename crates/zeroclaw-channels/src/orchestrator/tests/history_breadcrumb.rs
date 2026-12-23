@@ -551,3 +551,65 @@ fn a_row_sent_between_turns_is_read_without_closing_it_as_interrupted() {
         assert!(last.content.contains("second question"), "{request:?}");
     });
 }
+
+/// A tracked context whose store holds one exchange and the turn's inbound row.
+fn admitted_turn(
+    dir: &std::path::Path,
+) -> (
+    Arc<SqliteSessionBackend>,
+    Arc<ChannelRuntimeContext>,
+    AdmittedSenderTurn,
+    String,
+) {
+    let backend = Arc::new(SqliteSessionBackend::new(dir).unwrap());
+    let key = conversation_history_key(&user_message("m0", ""));
+    backend.append(&key, &ChatMessage::user("asked")).unwrap();
+    backend
+        .append(&key, &ChatMessage::assistant("answered"))
+        .unwrap();
+    let ctx = test_channel_ctx_with_backend_channel_and_provider(
+        Arc::clone(&backend) as Arc<dyn SessionBackend>,
+        Arc::new(RecordingChannel::default()),
+        Arc::new(RecordingProvider::default()),
+        50_000,
+    );
+    let admitted =
+        append_sender_turn_admitted(ctx.as_ref(), &key, ChatMessage::user("inbound"), true)
+            .expect("admitted");
+    (backend, ctx, admitted, key)
+}
+
+/// A trim from a turn whose session was reset must not bring the rows back.
+#[test]
+fn a_trim_after_a_reset_writes_nothing() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (backend, ctx, admitted, key) = admitted_turn(tmp.path());
+    backend.clear_messages(&key).unwrap();
+    backend.append(&key, &ChatMessage::user("fresh")).unwrap();
+
+    assert!(resync_sender_history_after_trim(
+        ctx.as_ref(),
+        &key,
+        &[ChatMessage::user("inbound")],
+        true,
+        &admitted.history,
+        false,
+        admitted.seen,
+    ));
+
+    let stored: Vec<String> = backend.load(&key).into_iter().map(|m| m.content).collect();
+    assert_eq!(stored, ["fresh"]);
+}
+
+/// The rollback removes this turn's row, not whatever was appended after it.
+#[test]
+fn a_rollback_keeps_a_row_appended_behind_the_orphan() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (backend, ctx, _admitted, key) = admitted_turn(tmp.path());
+    backend.append(&key, &ChatMessage::user("sent")).unwrap();
+
+    assert!(rollback_orphan_user_turn(ctx.as_ref(), &key, "inbound"));
+
+    let stored: Vec<String> = backend.load(&key).into_iter().map(|m| m.content).collect();
+    assert_eq!(stored, ["asked", "answered", "sent"]);
+}

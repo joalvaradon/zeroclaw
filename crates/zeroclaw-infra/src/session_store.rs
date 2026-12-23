@@ -78,26 +78,42 @@ fn possibly_same_transcript(_first: &Path, _second: &Path) -> bool {
     true
 }
 
-fn prefix_cursor(bytes: &[u8]) -> crate::session_backend::TranscriptCursor {
+/// Resets and deletions of each transcript file in this process.
+static TRANSCRIPT_RESETS: OnceLock<parking_lot::Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+
+fn transcript_resets(path: &Path) -> u64 {
+    let resets = TRANSCRIPT_RESETS.get_or_init(Default::default).lock();
+    resets.get(path).copied().unwrap_or(0)
+}
+
+fn note_transcript_reset(path: PathBuf) {
+    let mut resets = TRANSCRIPT_RESETS.get_or_init(Default::default).lock();
+    *resets.entry(path).or_insert(0) += 1;
+}
+
+fn prefix_cursor(bytes: &[u8], resets: u64) -> crate::session_backend::TranscriptCursor {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     crate::session_backend::TranscriptCursor(crate::session_backend::CursorKind::Prefix {
         bytes: bytes.len(),
         hash: hasher.finish(),
+        resets,
     })
 }
 
-/// What follows the prefix `seen` was taken from, unless the transcript no
-/// longer starts with those bytes.
+/// What follows the prefix `seen` was taken from, unless the file was reset or
+/// no longer starts with those bytes.
 fn bytes_after<'a>(
     bytes: &'a [u8],
     seen: &crate::session_backend::TranscriptCursor,
+    resets: u64,
 ) -> Option<&'a [u8]> {
     let crate::session_backend::CursorKind::Prefix { bytes: length, .. } = seen.0 else {
         return None;
     };
-    (bytes.len() >= length && prefix_cursor(&bytes[..length]) == *seen).then(|| &bytes[length..])
+    (bytes.len() >= length && prefix_cursor(&bytes[..length], resets) == *seen)
+        .then(|| &bytes[length..])
 }
 
 fn parse_rows(bytes: &[u8]) -> std::io::Result<Vec<ChatMessage>> {
@@ -705,6 +721,7 @@ impl SessionStore {
     }
 
     fn clear_messages_unlocked(&self, session_key: &str) -> std::io::Result<usize> {
+        note_transcript_reset(self.session_path(session_key));
         let _ = std::fs::remove_file(self.trim_breadcrumb_path(session_key));
         if !is_regular_jsonl_session_file(&self.session_path(session_key)) {
             return Ok(0);
@@ -733,6 +750,7 @@ impl SessionStore {
     ) -> std::io::Result<bool> {
         let path = self.session_path(session_key);
         let crumb_path = self.trim_breadcrumb_path(session_key);
+        note_transcript_reset(path.clone());
         if !is_regular_jsonl_session_file(&path) {
             let had_crumb = crumb_path.exists();
             let _ = std::fs::remove_file(&crumb_path);
@@ -1120,7 +1138,10 @@ impl SessionBackend for SessionStore {
         let messages = self.try_load(session_key)?;
         Ok(crate::session_backend::ConversationView {
             breadcrumb_present: self.get_trim_breadcrumb(session_key)?,
-            cursor: prefix_cursor(&self.transcript_bytes(session_key)?),
+            cursor: prefix_cursor(
+                &self.transcript_bytes(session_key)?,
+                transcript_resets(&self.session_path(session_key)),
+            ),
             messages,
         })
     }
@@ -1138,7 +1159,8 @@ impl SessionBackend for SessionStore {
             return Ok(ViewWrite::Missing);
         }
         let bytes = self.transcript_bytes(session_key)?;
-        let Some(later) = bytes_after(&bytes, seen) else {
+        let resets = transcript_resets(&self.session_path(session_key));
+        let Some(later) = bytes_after(&bytes, seen, resets) else {
             return Ok(ViewWrite::Stale);
         };
         let kept = parse_rows(later)?;
@@ -1154,7 +1176,7 @@ impl SessionBackend for SessionStore {
             .sum();
         written.truncate(lines);
         Ok(ViewWrite::Written {
-            cursor: prefix_cursor(&written),
+            cursor: prefix_cursor(&written, resets),
             kept,
         })
     }
@@ -1167,10 +1189,11 @@ impl SessionBackend for SessionStore {
     ) -> std::io::Result<Option<crate::session_backend::TranscriptCursor>> {
         let _guard = self.mutation_guard()?;
         let bytes = self.transcript_bytes(session_key)?;
-        let Some(later) = bytes_after(&bytes, seen) else {
+        let resets = transcript_resets(&self.session_path(session_key));
+        let Some(later) = bytes_after(&bytes, seen, resets) else {
             return Ok(None);
         };
-        Ok((parse_rows(later)?.len() == rows).then(|| prefix_cursor(&bytes)))
+        Ok((parse_rows(later)?.len() == rows).then(|| prefix_cursor(&bytes, resets)))
     }
 
     fn replace_conversation_state_if_exists(
@@ -2716,6 +2739,46 @@ mod tests {
             .unwrap();
         assert!(matches!(outcome, ViewWrite::Missing), "{outcome:?}");
         assert!(SessionBackend::list_sessions(&store).is_empty());
+    }
+
+    #[test]
+    fn an_empty_view_does_not_outlive_a_reset_or_deletion() {
+        use crate::session_backend::{SessionBackend, ViewWrite};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        // Taken before the session exists: still valid once it does.
+        let before = store.read_conversation("s").unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("first")).unwrap();
+        assert!(
+            store
+                .advance_cursor("s", &before.cursor, 1)
+                .unwrap()
+                .is_some()
+        );
+
+        SessionBackend::clear_messages(&store, "s").unwrap();
+        let emptied = store.read_conversation("s").unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("second")).unwrap();
+        SessionBackend::clear_messages(&store, "s").unwrap();
+        let outcome = store
+            .write_conversation_view("s", &emptied.cursor, &[ChatMessage::user("old")], false)
+            .unwrap();
+        assert!(matches!(outcome, ViewWrite::Stale), "{outcome:?}");
+        assert!(
+            store
+                .advance_cursor("s", &emptied.cursor, 0)
+                .unwrap()
+                .is_none()
+        );
+
+        let empty_again = store.read_conversation("s").unwrap();
+        SessionBackend::delete_session(&store, "s").unwrap();
+        assert!(
+            store
+                .advance_cursor("s", &empty_again.cursor, 0)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
