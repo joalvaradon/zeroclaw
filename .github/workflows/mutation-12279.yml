@@ -41,4 +41,4 @@ jobs:
           curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
           tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run tests
-        run: cargo nextest run --locked --no-fail-fast -p zeroclaw-infra -p zeroclaw-channels -E 'test(view_write_keeps) | test(view_of_a_reset) | test(sent_during_a_trimming) | test(connection_keeps_rows) | test(neither_duplicate) | test(webhook_turn_keeps)'
+        run: cargo nextest run --locked --no-fail-fast -p zeroclaw-infra -p zeroclaw-channels -p zeroclaw-gateway -p zeroclaw-runtime -E 'test(view_write_keeps) | test(view_of_a_reset) | test(sent_during_a_trimming) | test(connection_keeps_rows) | test(neither_duplicate) | test(webhook_turn_keeps)'
