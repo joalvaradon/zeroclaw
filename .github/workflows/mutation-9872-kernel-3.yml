@@ -1,0 +1,108 @@
+# Tercera ronda de comprobación por mutación (zeroclaw-kernel), en el fork: los dos arreglos de
+# las observaciones de Greptile sobre el prompt del hijo acotado. Cada job quita una pieza del
+# arreglo y debe hacer fallar el test que la cubre; si el texto a cambiar no aparece exactamente
+# una vez, el job falla como "MUTATION NOT APPLIED". Se dispara con un push a `mutation/**` DEL
+# FORK. No es parte del PR. Pins y toolchain: los de ci.yml en origin/master 636cfb3d98.
+name: Mutation 9872 kernel round 3
+
+on:
+  push:
+    branches: ["mutation/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation3-9872-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  mutate:
+    name: ${{ matrix.id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: M7-no-tool-workspace-carry
+            filters: "bounded_same_profile_second_hop bounded_cross_profile_prompt"
+            expect_fail: "bounded_same_profile_second_hop_prompt_names_the_workspace_its_tools_use"
+          - id: M8-skills-follow-target-workspace
+            filters: "bounded_same_profile_second_hop bounded_cross_profile_prompt"
+            expect_fail: "bounded_cross_profile_prompt_loads_skills_where_the_inherited_reader_does"
+          - id: M9-workspace-line-follows-caller
+            filters: "bounded_same_profile_second_hop bounded_cross_profile_prompt"
+            expect_fail: "bounded_same_profile_second_hop_prompt_names_the_workspace_its_tools_use bounded_cross_profile_prompt_names_target_workspace bounded_cross_profile_prompt_loads_skills_where_the_inherited_reader_does"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: mutation3-9872-kernel
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - run: git rev-parse HEAD
+      - name: Apply the mutation
+        env:
+          MUTATION_ID: ${{ matrix.id }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          p = 'crates/zeroclaw-kernel/src/tools/delegate.rs'
+          t = open(p, encoding='utf-8').read()
+          carry = (
+            "                        tool_workspace: sub_workspace\n                            .clone()\n                            .or_else(|| self.tool_workspace.clone()),\n",
+            "                        tool_workspace: None,\n")
+          skills = (
+            "        let prompt_workspace = if independent_target {\n            sub_workspace.as_deref().unwrap_or(&self.workspace_dir)\n        } else {\n            &self.workspace_dir\n        };\n",
+            "        let prompt_workspace = sub_workspace.as_deref().unwrap_or(&self.workspace_dir);\n")
+          section = (
+            "        let workspace_section = if independent_target {\n            None\n        } else {\n            sub_workspace.as_deref().or(self.tool_workspace.as_deref())\n        };\n",
+            "        let workspace_section: Option<&Path> = None;\n")
+          mutations = {
+            'M7-no-tool-workspace-carry': [carry],
+            'M8-skills-follow-target-workspace': [skills],
+            'M9-workspace-line-follows-caller': [section],
+          }
+          for old, new in mutations[os.environ['MUTATION_ID']]:
+              n = t.count(old)
+              if n != 1:
+                  print(f'MUTATION NOT APPLIED: anchor found {n} times', file=sys.stderr)
+                  sys.exit(3)
+              t = t.replace(old, new)
+          open(p, 'w', encoding='utf-8', newline='').write(t)
+          PY
+          git diff --stat
+          git diff | head -40
+      - name: Run the tests against the changed code
+        env:
+          FILTERS: ${{ matrix.filters }}
+          EXPECT_FAIL: ${{ matrix.expect_fail }}
+        run: |
+          set +e
+          cargo test --locked -p zeroclaw-kernel --lib -- $FILTERS --test-threads=1 2>&1 | tee "$RUNNER_TEMP/mut.log"
+          if grep -qE "^error(\[|:)|could not compile" "$RUNNER_TEMP/mut.log"; then
+            echo "COMPILE FAILURE under mutation (not a kill)"; exit 2
+          fi
+          echo "---- results"
+          grep -E "PARALLEL-RO|^test .* \.\.\. (ok|FAILED)$" "$RUNNER_TEMP/mut.log" | sed 's/^test tools::delegate::tests:://; s/^test tools:://'
+          missing=0
+          for name in $EXPECT_FAIL; do
+            if grep -qE "^test .*::${name} \.\.\. FAILED$" "$RUNNER_TEMP/mut.log"; then
+              echo "KILLED: $name"
+            else
+              echo "SURVIVED: $name"; missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || { echo "a test that should fail under this mutation passed"; exit 1; }
