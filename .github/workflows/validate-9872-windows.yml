@@ -1,0 +1,59 @@
+# Comprobación en Windows de los tests de zeroclaw-kernel de #9872, en el fork (no es parte del PR).
+# Espeja el job `Test Windows task-owner recovery` de ci.yml (mismos comandos y pins, runner
+# windows-latest en vez de blacksmith) y añade un paso informativo con los tests nuevos.
+# Se dispara con un push a una rama `validate/**` DEL FORK. Pins de ci.yml en origin/master b877a96adc.
+name: Validate 9872 windows
+
+on:
+  push:
+    branches: ["validate/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-9872-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  windows:
+    name: Test Windows (kernel lib tests compile + CI exact tests)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.100.1
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-9872-windows
+      - name: Ensure web/dist placeholder exists
+        shell: bash
+        run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: The kernel tests the CI job runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          cargo test --locked -p zeroclaw-kernel --lib \
+            --target x86_64-pc-windows-msvc \
+            control_plane::authority::tests::windows_process_exit_is_detected -- --exact 2>&1 | tee "$RUNNER_TEMP/exit.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/exit.log"
+          cargo test --locked -p zeroclaw-kernel --lib \
+            --target x86_64-pc-windows-msvc \
+            control_plane::boot::tests::recovery_retains_live_foreign_process_then_reclaims_after_exit -- --exact 2>&1 | tee "$RUNNER_TEMP/recovery.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/recovery.log"
+      - name: The bounded workspace tests on Windows (informational)
+        continue-on-error: true
+        shell: bash
+        run: |
+          cargo test --locked -p zeroclaw-kernel --lib \
+            --target x86_64-pc-windows-msvc \
+            bounded_ production_registry_stamps -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/bounded.log" | grep -E "^test .* \.\.\. |test result:" || true
