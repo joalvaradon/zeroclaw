@@ -512,11 +512,16 @@ impl BoundedCommandTool {
         let target =
             zeroclaw_config::policy::ShellTarget::of(self.runtime.as_ref(), effective_path);
         // The target's policy is last in the chain and is the one the inner
-        // shell checks the command with and confirms the built program
-        // against. Every ancestor reads the command in that same grammar, so
-        // an ancestor whose own sandbox choice would read it in bash's
-        // grammar cannot accept a form the program that runs reads
-        // differently.
+        // shell checks the command with. Every ancestor reads the command in
+        // that same grammar, whatever its own sandbox settings would pick, so
+        // every check of a command reads it as the program that runs does.
+        // The inner shell works the grammar out itself, from the same policy,
+        // runtime and `PATH`, so the two agree because they are given the same
+        // inputs; a change to either side has to keep them equal.
+        debug_assert!(
+            !self.policies.0.is_empty(),
+            "a bounded command tool is built with at least the target's policy"
+        );
         let shell = self.policies.0.last()?.command_shell(target);
         self.policies
             .0
@@ -19950,49 +19955,151 @@ mod tests {
         assert!(!fixture.target_workspace.join("probe.txt").exists());
     }
 
-    /// An ancestor without a container sandbox would read a command in bash's
-    /// grammar on its own, while a target that may run in a container reads it
-    /// in the portable grammar. The ancestor must use the target's grammar, so
-    /// it cannot accept a form the program that runs reads differently.
+    /// Two policies that read a command in different grammars on this host,
+    /// and the runtime they are checked against.
     #[cfg(unix)]
-    #[test]
-    fn bounded_shell_reads_every_ancestors_command_in_the_targets_grammar() {
+    struct GrammarPair {
+        unsandboxed: Arc<SecurityPolicy>,
+        containerised: Arc<SecurityPolicy>,
+        runtime: Arc<dyn RuntimeAdapter>,
+    }
+
+    /// Both directions of one rule: every ancestor reads a bounded shell
+    /// command in the grammar of the target's policy, the one the rebuilt
+    /// shell reads it in, not in the one its own sandbox settings would pick.
+    /// `None` when the host cannot tell the two grammars apart (no `bash`, or
+    /// `bash` is a link to another shell), which skips the test that asked.
+    #[cfg(unix)]
+    fn grammar_pair(dir: &Path) -> Option<GrammarPair> {
         use super::super::shell::shell_grammar_test_support::{
-            BASH_ONLY_HEREDOC, MispredictingRuntime, host_bash, wildcard_policy,
+            MispredictingRuntime, host_bash, wildcard_policy,
         };
         let Some(bash) = host_bash() else {
             eprintln!("skipping: needs bash on the host");
-            return;
+            return None;
         };
-        let dir = tempfile::tempdir().unwrap();
-        let ancestor = Arc::new(wildcard_policy(dir.path()));
+        let unsandboxed = Arc::new(wildcard_policy(dir));
         let containerised = Arc::new(SecurityPolicy {
             sandbox_enabled: Some(true),
             sandbox_backend: Some("docker".into()),
-            ..wildcard_policy(dir.path())
+            ..wildcard_policy(dir)
         });
-        let wrapped = |chain: Vec<Arc<SecurityPolicy>>| BoundedCommandTool {
+        let runtime: Arc<dyn RuntimeAdapter> =
+            Arc::new(MispredictingRuntime::new(bash.clone(), bash));
+        let target = zeroclaw_config::policy::ShellTarget::of(runtime.as_ref(), None);
+        if unsandboxed.command_shell(target) == containerised.command_shell(target) {
+            eprintln!("skipping: the host's bash does not read as bash");
+            return None;
+        }
+        Some(GrammarPair {
+            unsandboxed,
+            containerised,
+            runtime,
+        })
+    }
+
+    #[cfg(unix)]
+    fn command_tool_over(
+        chain: Vec<Arc<SecurityPolicy>>,
+        runtime: &Arc<dyn RuntimeAdapter>,
+        cwd: &Path,
+    ) -> BoundedCommandTool {
+        BoundedCommandTool {
             inner: Arc::new(EchoTool),
             policies: Arc::new(BoundedMemoryPolicyChain(chain)),
-            runtime: Arc::new(MispredictingRuntime::new(bash.clone(), bash.clone())),
+            runtime: Arc::clone(runtime),
             forwarded_env: None,
-            cwd: dir.path().to_path_buf(),
+            cwd: cwd.to_path_buf(),
+        }
+    }
+
+    /// An ancestor without a container sandbox would read a command in bash's
+    /// grammar on its own, while a target that may run in a container reads it
+    /// in the portable grammar. The ancestor must use the target's grammar.
+    #[cfg(unix)]
+    #[test]
+    fn bounded_shell_reads_every_ancestors_command_in_the_targets_grammar() {
+        use super::super::shell::shell_grammar_test_support::BASH_ONLY_HEREDOC;
+        let dir = tempfile::tempdir().unwrap();
+        let Some(GrammarPair {
+            unsandboxed,
+            containerised,
+            runtime,
+        }) = grammar_pair(dir.path())
+        else {
+            return;
         };
         let args = json!({"command": BASH_ONLY_HEREDOC});
 
         // Control: with an unsandboxed target, both read the command as bash
         // and the ancestor admits it, so a refusal below comes from the grammar.
         assert!(
-            wrapped(vec![Arc::clone(&ancestor), Arc::clone(&ancestor)])
-                .ancestor_refusal(&args)
-                .is_none()
+            command_tool_over(
+                vec![Arc::clone(&unsandboxed), Arc::clone(&unsandboxed)],
+                &runtime,
+                dir.path()
+            )
+            .ancestor_refusal(&args)
+            .is_none()
         );
 
-        let refusal = wrapped(vec![ancestor, containerised])
+        let refusal = command_tool_over(vec![unsandboxed, containerised], &runtime, dir.path())
             .ancestor_refusal(&args)
             .expect("the ancestor reads the command in the target's portable grammar");
         assert!(!refusal.success);
-        assert!(refusal.error.is_some());
+        assert!(
+            refusal
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("Command not allowed by security policy")),
+            "the refusal is the ancestor's command policy: {:?}",
+            refusal.error
+        );
+    }
+
+    /// The reverse: an ancestor whose own sandbox settings would read the
+    /// portable grammar admits a bash-only form when the target's shell is
+    /// bash. The target's grammar is the one the rebuilt shell reads it in,
+    /// and the caller's sandbox does not follow a rebuilt shell.
+    #[cfg(unix)]
+    #[test]
+    fn bounded_shell_reads_a_containerised_ancestors_command_in_a_bash_targets_grammar() {
+        use super::super::shell::shell_grammar_test_support::BASH_ONLY_HEREDOC;
+        let dir = tempfile::tempdir().unwrap();
+        let Some(GrammarPair {
+            unsandboxed,
+            containerised,
+            runtime,
+        }) = grammar_pair(dir.path())
+        else {
+            return;
+        };
+        let args = json!({"command": BASH_ONLY_HEREDOC});
+
+        // Control: with a containerised target the same ancestor reads the
+        // portable grammar and refuses, so the admission below comes from the
+        // target's grammar.
+        let refusal = command_tool_over(
+            vec![Arc::clone(&containerised), Arc::clone(&containerised)],
+            &runtime,
+            dir.path(),
+        )
+        .ancestor_refusal(&args)
+        .expect("a containerised ancestor reads the command in the portable grammar");
+        assert!(
+            refusal
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("Command not allowed by security policy")),
+            "the refusal is the ancestor's command policy: {:?}",
+            refusal.error
+        );
+
+        assert!(
+            command_tool_over(vec![containerised, unsandboxed], &runtime, dir.path())
+                .ancestor_refusal(&args)
+                .is_none()
+        );
     }
 
     #[cfg(not(windows))]

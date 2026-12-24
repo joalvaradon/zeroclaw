@@ -781,6 +781,10 @@ mod tests {
 /// A skills port for tests that need to see which workspace a prompt's skills were
 /// loaded from. It answers only for workspaces under the armed root and behaves as the
 /// no-op port for every other path, so tests that do not arm it are unaffected.
+///
+/// The port, the armed root and the load log are process-wide and are never disarmed, so
+/// only one test may arm it: a second one would replace the first one's root and clear its
+/// log while it runs.
 #[cfg(test)]
 pub(crate) mod skill_probe {
     use super::*;
