@@ -1,0 +1,280 @@
+# Validación del PR de #9872 (zeroclaw-kernel) en GitHub Actions del fork, sin compilar en local.
+#
+# Se dispara con un push a una rama `validate/**` DEL FORK. Prueba el árbol de esa rama tal
+# cual: la cabeza a validar más un único commit que añade este archivo. Nunca se añade a la
+# rama del PR.
+#
+# Action pins y toolchain: los de .github/workflows/ci.yml en origin/master 636cfb3d98
+# (leídos el 2026-12-23): checkout de0fac2e, rust-toolchain e97e2d8c, rust-cache 6323deb1,
+# toolchain 1.100.1. Runner ubuntu-latest (ci.yml usa blacksmith, que el fork no tiene).
+#
+# Espeja de ci.yml: Format, Lint (clippy ci-all + gates), Check (2 filas), Test (nextest del
+# workspace), Test (opt-in tools), Test (CLI-only) y las pruebas de plugins cranelift del kernel.
+# NO espeja: jobs de Windows, nix, docs, msrv, bench, postgres, landlock, security, web ni los
+# de contenedor. Un verde aquí no sustituye al CI del PR.
+name: Validate 9872 kernel
+
+on:
+  push:
+    branches: ["validate/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-9872-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.100.1
+          components: rustfmt
+      - run: git rev-parse HEAD
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  new-tests:
+    # Señal rápida: solo los tests de este cambio y su entorno inmediato.
+    name: kernel lib tests of the bounded workspace tools
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-9872-kernel-new
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - run: git rev-parse HEAD && git log --oneline -8
+      - name: New and related tests, one by one filter
+        run: |
+          set -o pipefail
+          cargo test --locked -p zeroclaw-kernel --lib -- \
+            bounded_cross_profile bounded_same_profile_file_write bounded_supplied_tool \
+            bounded_second_hop_file bounded_second_hop_shell bounded_background_cross \
+            bounded_background_shell bounded_background_delegation_from \
+            bounded_workspace_rebuild bounded_refused_workspace_rebuild bounded_same_profile_second_hop \
+            bounded_parallel_delegation_from production_registry_stamps \
+            --test-threads=1 2>&1 | tee "$RUNNER_TEMP/new-tests.log"
+      - name: Show the failures
+        if: failure()
+        run: |
+          grep -E "^test .*FAILED|panicked|^error" -A4 "$RUNNER_TEMP/new-tests.log" | head -120 || true
+      - name: "Whole tools::delegate module"
+        run: |
+          cargo test --locked -p zeroclaw-kernel --lib tools::delegate:: -- --test-threads=1
+      - name: Rest of the kernel lib
+        run: |
+          cargo test --locked -p zeroclaw-kernel --lib -- --skip tools::delegate:: --test-threads=1
+
+  lint:
+    name: Lint (clippy ci-all + gates)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.100.1
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-9872-kernel-lint
+      - name: Install system dependencies
+        run: bash scripts/ci/apt_install.sh libudev-dev ripgrep
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: Clippy runner contract tests
+        run: bash scripts/ci/run_clippy.test.sh
+      - name: Clippy
+        shell: bash
+        run: |
+          bash scripts/ci/run_clippy.sh \
+            --scope workspace \
+            --summary-title "Lint diagnostics" \
+            --log-name cargo-clippy.log
+      - name: Orphan Rust sources gate
+        run: |
+          python3 scripts/ci/orphan_rust_sources_gate_test.py
+          python3 scripts/ci/orphan_rust_sources_gate.py
+      - name: Rustdoc warnings gate
+        run: cargo doc --no-deps --workspace --exclude zeroclaw-desktop
+      - name: Comment hygiene gate
+        run: |
+          bash scripts/ci/comment_hygiene_gate.test.sh
+          bash scripts/ci/comment_hygiene_gate.sh
+      - name: Container build inputs gate
+        run: |
+          bash scripts/ci/container_build_inputs_gate.test.sh
+          bash scripts/ci/container_build_inputs_gate.sh
+
+  check:
+    name: Check (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTFLAGS: -D warnings
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: no default features
+            cache-key: check
+            args: --workspace --exclude zeroclaw-desktop --no-default-features
+          - name: default features, all targets
+            cache-key: check-all-targets
+            args: --workspace --exclude zeroclaw-desktop --all-targets
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-9872-kernel-${{ matrix.cache-key }}
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: Check
+        run: cargo check --locked ${{ matrix.args }}
+
+  test:
+    name: Test (workspace, nextest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-9872-kernel-test
+      - name: Check firmware protocol crate
+        run: ./scripts/ci/firmware_protocol_gate.sh
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: Install test system dependencies
+        run: bash scripts/ci/apt_install.sh lld expect python3
+      - name: Install cargo-nextest
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
+      - name: Run tests
+        run: cargo nextest run --locked --workspace --exclude zeroclaw-desktop
+      - name: Test runtime composition as an external consumer
+        run: cargo test --locked -p runtime-composition-consumer
+
+  test-tool-features:
+    name: Test (opt-in tools)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.100.1
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-9872-kernel-toolfeatures
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: Install test system dependencies
+        run: bash scripts/ci/apt_install.sh lld expect python3
+      - name: Install cargo-nextest
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
+      - name: Run opt-in tool tests
+        run: >-
+          cargo nextest run --locked --no-fail-fast
+          -p zeroclaw -p zeroclaw-config -p zeroclaw-tools -p zeroclaw-kernel -p zeroclaw-runtime -p zeroclaw-channels -p zeroclaw-gateway
+          --features tools-compat
+          --lib --test integration
+          -E 'not binary(integration) or test(/^report_template_tool_test::/)'
+
+  plugin-tests:
+    name: kernel tests with plugins-wasm-cranelift
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.100.1
+          targets: wasm32-wasip2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-9872-kernel-plugins
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: "agent::plugin_live_config"
+        run: cargo test --locked -p zeroclaw-kernel --features plugins-wasm-cranelift --lib agent::plugin_live_config
+      - name: "tools::plugin_wake"
+        run: cargo test --locked -p zeroclaw-kernel --features plugins-wasm-cranelift --lib tools::plugin_wake
+
+  cli-only:
+    name: Test (CLI-only build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: 1.100.1
+          components: clippy
+          targets: wasm32-wasip2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: validate-9872-kernel-clionly
+      - run: mkdir -p web/dist && touch web/dist/.gitkeep
+      - name: Install test system dependencies
+        run: bash scripts/ci/apt_install.sh lld expect python3
+      - name: Install cargo-nextest
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
+      - name: Resolve the CLI-only feature set
+        id: features
+        run: |
+          list="$(cargo run --quiet --locked -p xtask --bin generate -- features --selection cli-only --target x86_64-unknown-linux-gnu)"
+          echo "list=${list}" >> "$GITHUB_OUTPUT"
+      - name: Clippy (CLI-only build)
+        run: cargo clippy --locked -p zeroclaw --all-targets --no-default-features --features "${{ steps.features.outputs.list }}" -- -D warnings
+      - name: Test (CLI-only build)
+        run: cargo nextest run --locked -p zeroclaw --no-default-features --features "${{ steps.features.outputs.list }}" --lib --bins --test component --test integration --test system --test architecture
